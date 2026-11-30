@@ -1103,6 +1103,15 @@ class TestBaseStrategyGetSignal:
 class TestCloseStalePositions:
     """遗留持仓平仓（换月场景）测试"""
 
+    @staticmethod
+    def _auto_finish(strategy: BaseStrategy) -> None:
+        """mock发单后立即完结指令（串行发单会等待完结，避免测试挂起）"""
+
+        async def _finish(_strategy_id, cmd):
+            cmd.status = "FINISHED"
+
+        strategy.strategy_manager.send_order_cmd.side_effect = _finish
+
     async def _setup_stale(self, strategy: BaseStrategy) -> PositionData:
         """构造遗留持仓场景：策略配置合约为 SHFE.rb2505，遗留合约为 SHFE.rb2501"""
         await strategy.init(datetime.now())
@@ -1119,26 +1128,53 @@ class TestCloseStalePositions:
 
     @pytest.mark.asyncio
     async def test_close_stale_positions_sends_close_cmds(self, strategy: BaseStrategy):
-        """测试检测到遗留持仓时发送双向平仓指令"""
+        """测试检测到遗留持仓时发送双向平仓指令（先平多再平空）"""
         await self._setup_stale(strategy)
+        self._auto_finish(strategy)
 
         await strategy.close_stale_positions()
 
         assert len(strategy._pending_cmds) == 2
         assert strategy.strategy_manager.send_order_cmd.await_count == 2
         cmds = [c.args[1] for c in strategy.strategy_manager.send_order_cmd.await_args_list]
-        by_direction = {c.direction: c for c in cmds}
         # 平多：SELL CLOSE 3手；平空：BUY CLOSE 2手
-        assert by_direction[Direction.SELL].offset == Offset.CLOSE
-        assert by_direction[Direction.SELL].volume == 3
-        assert by_direction[Direction.SELL].symbol == "SHFE.rb2501"
-        assert by_direction[Direction.BUY].offset == Offset.CLOSE
-        assert by_direction[Direction.BUY].volume == 2
+        assert cmds[0].direction == Direction.SELL
+        assert cmds[0].offset == Offset.CLOSE
+        assert cmds[0].volume == 3
+        assert cmds[0].symbol == "SHFE.rb2501"
+        assert cmds[1].direction == Direction.BUY
+        assert cmds[1].offset == Offset.CLOSE
+        assert cmds[1].volume == 2
+
+    @pytest.mark.asyncio
+    async def test_close_stale_positions_serial_legs(self, strategy: BaseStrategy):
+        """双腿串行平仓：第一腿未完结前不发第二腿（避免同时挂出互撞自成交）"""
+        await self._setup_stale(strategy)
+
+        task = asyncio.create_task(strategy.close_stale_positions())
+        await asyncio.sleep(0.6)  # 越过一次完结轮询
+        assert strategy.strategy_manager.send_order_cmd.await_count == 1
+
+        # 第一腿完结后才发第二腿
+        strategy._pending_cmds[0].status = "FINISHED"
+        for _ in range(20):
+            await asyncio.sleep(0.1)
+            if strategy.strategy_manager.send_order_cmd.await_count == 2:
+                break
+        assert strategy.strategy_manager.send_order_cmd.await_count == 2
+        cmds = [c.args[1] for c in strategy.strategy_manager.send_order_cmd.await_args_list]
+        assert cmds[0].direction == Direction.SELL
+        assert cmds[1].direction == Direction.BUY
+
+        # 第二腿完结后任务结束
+        strategy._pending_cmds[1].status = "FINISHED"
+        await asyncio.wait_for(task, timeout=5)
 
     @pytest.mark.asyncio
     async def test_close_stale_positions_closes_all_stale_symbols(self, strategy: BaseStrategy):
         """多个遗留合约在同一次任务中全部平仓，配置合约本身不触发"""
         await strategy.init(datetime.now())
+        self._auto_finish(strategy)
         strategy._positions = {
             "SHFE.rb2505": PositionData(
                 symbol="SHFE.rb2505",
@@ -1174,6 +1210,7 @@ class TestCloseStalePositions:
     async def test_close_stale_positions_sends_even_with_pending_cmd(self, strategy: BaseStrategy):
         """测试有在途指令时仍会发送遗留平仓指令（任务每日仅触发一次，不做防重）"""
         await self._setup_stale(strategy)
+        self._auto_finish(strategy)
 
         # 先制造一个在途指令
         pending = OrderCmd(
@@ -1188,8 +1225,9 @@ class TestCloseStalePositions:
 
     @pytest.mark.asyncio
     async def test_close_stale_positions_retry_after_cmd_finished(self, strategy: BaseStrategy):
-        """测试指令结束后不再阻塞，持仓记录仍在时下一tick可重试"""
+        """测试指令结束后不再阻塞，持仓记录仍有剩余时下次任务重试"""
         await strategy.init(datetime.now())
+        self._auto_finish(strategy)
         stale = PositionData(
             symbol="SHFE.rb2501",
             exchange=Exchange.SHFE,
@@ -1202,15 +1240,10 @@ class TestCloseStalePositions:
         await strategy.close_stale_positions()
         assert strategy.strategy_manager.send_order_cmd.await_count == 1
 
-        # 模拟平仓指令完成（未完全成交，持仓记录仍有剩余）
-        cmd = strategy._pending_cmds[0]
-        cmd.status = "FINISHED"
-        strategy._on_cmd_change(cmd)
-
-        # 指令完成后不再有pending指令
+        # 指令完结后不再有pending指令
         assert not strategy._has_pending_cmd()
 
-        # 下一tick持仓记录仍有持仓，重新发起平仓
+        # 持仓记录仍有剩余（未成交），下次任务重新发起平仓
         await strategy.close_stale_positions()
         assert strategy.strategy_manager.send_order_cmd.await_count == 2
 
@@ -1267,6 +1300,7 @@ class TestCloseStalePositions:
         strategy.strategy_manager.send_order_cmd.assert_not_awaited()
 
         # 信号退出完成后保护解除，恢复平仓
+        self._auto_finish(strategy)
         strategy.signals[0].exit_filled_volume = 2
         await strategy.close_stale_positions()
         strategy.strategy_manager.send_order_cmd.assert_awaited_once()

@@ -760,6 +760,7 @@ class BaseStrategy:
         平仓量以策略持仓记录为准，OrderCmd执行时会按账户实际持仓校验并拆今昨仓。
         未了结信号覆盖的旧合约属正常隔夜持仓，由信号引擎在原合约退出，跳过不平
         （此处平仓不带signal_id，成交不归因信号，引擎会重复退出导致反向超仓）。
+        双腿串行平仓（先平多再平空），避免同时挂出互撞自成交。
         """
         if self.closing_paused:
             return
@@ -800,7 +801,26 @@ class BaseStrategy:
                     f"(多{position.pos_long}/空{position.pos_short})，"
                     f"与配置合约 {self.symbol} 不一致"
                 )
-                await self.send_order_cmds(cmds)
+                await self._send_cmds_serial(cmds)
+
+    async def _send_cmds_serial(self, cmds: list[OrderCmd]) -> None:
+        """
+        串行发单：逐条等待完结再发下一条。
+        锁对子双腿同时挂出时，薄盘口下先挂出的剩余单会成为最优对手价，
+        可能被自己的后一腿撮合（自成交）；串行后两腿之间短暂单边敞口可接受。
+        """
+        loop = asyncio.get_running_loop()
+        for cmd in cmds:
+            await self.send_order_cmds([cmd])
+            deadline = loop.time() + (cmd.cmd_timeout or 300) + 60
+            while not cmd.is_finished and loop.time() < deadline:
+                await asyncio.sleep(0.5)
+            if not cmd.is_finished:
+                logger.warning(
+                    f"策略 [{self.strategy_id}] 指令等待完结超时，"
+                    f"剩余腿留待次日任务重试: {cmd.cmd_id}"
+                )
+                return
 
     def _on_cmd_change(self, cmd: OrderCmd) -> None:
         """处理订单状态变化（支持多指令和多合约持仓）"""
