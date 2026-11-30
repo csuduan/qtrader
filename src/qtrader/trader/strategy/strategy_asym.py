@@ -369,23 +369,6 @@ class AsymStrategy(BaseStrategy):
             await self.send_order_cmds(cmds)
         await self._cleanup_residual_pairs()
 
-    async def close_stale_positions(self) -> None:
-        """平遗留持仓：未了结信号覆盖的旧合约属正常隔夜持仓，不在此平仓"""
-        protected_symbols = {
-            s.symbol
-            for s in self.signals
-            if s.entry_filled_volume > s.exit_filled_volume and s.symbol != self.symbol
-        }
-        protected = {s: self._positions.pop(s) for s in protected_symbols if s in self._positions}
-        if protected:
-            logger.info(
-                f"策略 [{self.strategy_id}] 未了结信号覆盖的旧合约持仓不平: {list(protected)}"
-            )
-        try:
-            await super().close_stale_positions()
-        finally:
-            self._positions.update(protected)
-
     def _on_symbol_changed(self, old_symbol: str) -> None:
         """换月清理当日早盘累积（信号口径要求当天主力行情，不可新旧合约混算）"""
         self._reset_day_state()

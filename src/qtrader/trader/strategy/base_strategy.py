@@ -801,11 +801,19 @@ class BaseStrategy:
         平掉与当前配置合约不一致的遗留持仓（换月场景）。
         由定时任务（JobManager.close_stale_positions）每日开盘后触发一次。
         平仓量以策略持仓记录为准，OrderCmd执行时会按账户实际持仓校验并拆今昨仓。
+        未了结信号覆盖的旧合约属正常隔夜持仓，由信号引擎在原合约退出，跳过不平
+        （此处平仓不带signal_id，成交不归因信号，引擎会重复退出导致反向超仓）。
         """
         if self.closing_paused:
             return
+        protected = {s.symbol for s in self.signals if s.entry_filled_volume > s.exit_filled_volume}
         for symbol, position in list(self._positions.items()):
             if symbol == self.symbol or position.total_pos <= 0:
+                continue
+            if symbol in protected:
+                logger.info(
+                    f"策略 [{self.strategy_id}] 遗留持仓 {symbol} 有未了结信号覆盖，跳过平仓"
+                )
                 continue
 
             cmds: list[OrderCmd] = []

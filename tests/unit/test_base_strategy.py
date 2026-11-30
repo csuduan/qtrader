@@ -1241,3 +1241,32 @@ class TestCloseStalePositions:
 
         strategy.strategy_manager.send_order_cmd.assert_not_awaited()
         assert len(strategy._pending_cmds) == 0
+
+    @pytest.mark.asyncio
+    async def test_close_stale_positions_skip_signal_protected(self, strategy: BaseStrategy):
+        """测试未了结信号覆盖的旧合约跳过平仓（由信号引擎在原合约退出）"""
+        await strategy.init(datetime.now())
+        stale = PositionData(
+            symbol="SHFE.rb2501",
+            exchange=Exchange.SHFE,
+            multiple=10,
+            pos_long_yd=2,
+            strategy_id=strategy.strategy_id,
+        )
+        strategy._positions = {"SHFE.rb2501": stale}
+        strategy.signal = Signal(
+            signal_id="s1",
+            symbol="SHFE.rb2501",
+            entry_volume=2,
+            entry_filled_volume=2,
+            exit_date="2026-11-30",
+        )
+
+        await strategy.close_stale_positions()
+
+        strategy.strategy_manager.send_order_cmd.assert_not_awaited()
+
+        # 信号退出完成后保护解除，恢复平仓
+        strategy.signals[0].exit_filled_volume = 2
+        await strategy.close_stale_positions()
+        strategy.strategy_manager.send_order_cmd.assert_awaited_once()
