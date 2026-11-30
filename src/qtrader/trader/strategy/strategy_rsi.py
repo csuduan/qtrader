@@ -8,6 +8,11 @@ RSI 可执行策略
 3. 在交易窗口内开仓
 4. 设置止盈止损
 5. 强制平仓时间平仓
+
+执行：每交易日最多一条Signal（信号即台账，持久化signals表，重启恢复），
+基类信号执行引擎逐tick按剩余手数发单——建仓优先激活反向锁腿，止盈/止损/
+强平标记exit后一律反向开仓锁仓退出（规避平今费，机制见base_strategy），
+跨日未结束信号init时作废退出，残留锁对子由后续入场激活自然消耗。
 """
 
 import contextlib
@@ -79,7 +84,6 @@ class RsiStrategy(BaseStrategy):
         """策略初始化，将配置字典转换为RsiParam"""
         logger.info(f"策略 [{self.strategy_id}] 初始化...")
         # 基础变量
-        self.signal = None
         self._pending_cmds = []
         self._hist_cmds = {}
         self.trading_day = trading_day
@@ -137,9 +141,31 @@ class RsiStrategy(BaseStrategy):
             logger.info(f"策略 [{self.strategy_id}] 昨收(高波口径): {self._prev_close}")
             self.indicator_mgr.update_hv(prev_close=self._prev_close)
 
+        # 恢复信号台账（跨日未结束的作废退出，有成交的由执行引擎锁仓退出）
+        await self._load_signals()
+        self._expire_stale_signals()
+
         self.inited = True
         logger.info(f"策略 [{self.strategy_id}] 初始化完成")
         return True
+
+    def _current_signal(self) -> Signal | None:
+        """今日信号（日内策略每交易日最多一条）"""
+        today = self._today_str()
+        return next((s for s in self.signals if s.entry_date == today), None)
+
+    def _expire_stale_signals(self) -> None:
+        """跨日未结束信号作废退出（日内策略信号当日必结束；有建仓成交的由引擎锁仓退出）"""
+        today = self._today_str()
+        stale = [
+            s for s in self.signals if s.entry_date and s.entry_date < today and not s.exit_date
+        ]
+        for s in stale:
+            s.exit_date = today
+            s.exit_reason = "跨日作废退出"
+            logger.warning(f"策略 [{self.strategy_id}] 跨日信号作废退出: {s.signal_id}")
+        if stale:
+            self._save_signals_bg()
 
     def update_params(self, params: dict[str, Any]) -> None:
         """
@@ -175,11 +201,10 @@ class RsiStrategy(BaseStrategy):
         )
 
     async def on_tick(self, tick: TickData) -> None:
-        """Tick行情回调"""
+        """Tick行情回调：信号执行引擎逐tick向信号目标收敛"""
         if tick.symbol != self.symbol:
             return
-        await self.execute_signal()
-        pass
+        await self.execute_signals()
 
     async def on_bar(self, bar: BarData) -> None:
         """K线行情回调"""
@@ -206,18 +231,15 @@ class RsiStrategy(BaseStrategy):
 
     def _apply_force_exit(self, bar_time: time, close_price: float) -> None:
         """强平检查：到达强平时间且信号未结束时强制结束信号"""
-        if (
-            self.signal
-            and self.signal.side != 0
-            and not self.signal.exit_time
-            and bar_time >= self.param.force_exit_time
-        ):
-            self.signal.exit_price = close_price
-            self.signal.exit_time = bar_time
-            self.signal.exit_date = self._today_str()
-            self.signal.exit_reason = "FORCE"
-            self._record_signal_event("EXIT", self.signal.side, close_price, bar_time, "FORCE")
-            logger.info(f"策略 [{self.strategy_id}] 信号结束: {self.signal}")
+        sig = self._current_signal()
+        if sig and sig.side != 0 and not sig.exit_time and bar_time >= self.param.force_exit_time:
+            sig.exit_price = close_price
+            sig.exit_time = bar_time
+            sig.exit_date = self._today_str()
+            sig.exit_reason = "FORCE"
+            self._record_signal_event("EXIT", sig.side, close_price, bar_time, "FORCE")
+            self._save_signals_bg()
+            logger.info(f"策略 [{self.strategy_id}] 信号结束: {sig}")
 
     async def _on_bar_high_vol(
         self, bar: BarData, bar_time: time, short_bar: BarData | None
@@ -234,31 +256,28 @@ class RsiStrategy(BaseStrategy):
             self.indicator_mgr.record_bar(bar)
 
         # 止损检查：仅在完整5分钟K线形成时以收盘价确认
-        if (
-            self.signal
-            and self.signal.side != 0
-            and not self.signal.exit_time
-            and short_bar is not None
-        ):
-            exit_reason = self._check_hv_exit_conditions(short_bar.close_price, self.signal)
+        sig = self._current_signal()
+        if sig and sig.side != 0 and not sig.exit_time and short_bar is not None:
+            exit_reason = self._check_hv_exit_conditions(short_bar.close_price, sig)
             if exit_reason:
-                self.signal.exit_price = short_bar.close_price
-                self.signal.exit_time = bar_time
-                self.signal.exit_date = self._today_str()
-                self.signal.exit_reason = exit_reason
+                sig.exit_price = short_bar.close_price
+                sig.exit_time = bar_time
+                sig.exit_date = self._today_str()
+                sig.exit_reason = exit_reason
                 self._record_signal_event(
-                    "EXIT", self.signal.side, short_bar.close_price, bar_time, exit_reason
+                    "EXIT", sig.side, short_bar.close_price, bar_time, exit_reason
                 )
-                logger.info(f"策略 [{self.strategy_id}] 信号结束: {self.signal}")
+                self._save_signals_bg()
+                logger.info(f"策略 [{self.strategy_id}] 信号结束: {sig}")
 
-        if self.signal:
+        if sig:
             # 已经有信号了，当天不再产生新信号了
             return
 
         # 09:45开盘动量判断（每品种每日最多一笔）
         side = self._try_hv_entry(bar)
         if side != 0:
-            self.signal = Signal(
+            sig = Signal(
                 signal_id=self._new_signal_id(self._today_str()),
                 symbol=self.symbol,
                 entry_date=self._today_str(),
@@ -266,8 +285,10 @@ class RsiStrategy(BaseStrategy):
                 entry_time=bar_time,
                 entry_volume=side * self.volume,
             )
+            self.signals.append(sig)
+            self._save_signals_bg()
             self._record_signal_event("ENTRY", side, bar.close_price, bar_time)
-            logger.info(f"策略 [{self.strategy_id}] 高波信号开始: {self.signal}")
+            logger.info(f"策略 [{self.strategy_id}] 高波信号开始: {sig}")
 
     async def _on_bar_rsi(self, bar: BarData, bar_time: time, short_bar: BarData | None) -> None:
         """普通日RSI模式（mode=0）bar处理：原有RSI信号路径"""
@@ -277,19 +298,19 @@ class RsiStrategy(BaseStrategy):
             self.indicator_mgr.record_bar(bar, rsi_short=rsi_short, rsi_long=rsi_long)
 
         # 止盈止损检查
-        if self.signal and self.signal.side != 0 and not self.signal.exit_time:
-            exit_reason = self._check_exit_conditions(bar.close_price, self.signal)
+        sig = self._current_signal()
+        if sig and sig.side != 0 and not sig.exit_time:
+            exit_reason = self._check_exit_conditions(bar.close_price, sig)
             if exit_reason:
-                self.signal.exit_price = bar.close_price
-                self.signal.exit_time = bar_time
-                self.signal.exit_date = self._today_str()
-                self.signal.exit_reason = exit_reason
-                self._record_signal_event(
-                    "EXIT", self.signal.side, bar.close_price, bar_time, exit_reason
-                )
-                logger.info(f"策略 [{self.strategy_id}] 信号结束: {self.signal}")
+                sig.exit_price = bar.close_price
+                sig.exit_time = bar_time
+                sig.exit_date = self._today_str()
+                sig.exit_reason = exit_reason
+                self._record_signal_event("EXIT", sig.side, bar.close_price, bar_time, exit_reason)
+                self._save_signals_bg()
+                logger.info(f"策略 [{self.strategy_id}] 信号结束: {sig}")
 
-        if self.signal:
+        if sig:
             # 已经有信号了，当天不再产生新信号了
             return
 
@@ -311,7 +332,7 @@ class RsiStrategy(BaseStrategy):
 
         # 记录信号（附满足的条件公式，供指标图展示信号原因）
         entry_reason = self._rsi_entry_reason(side)
-        self.signal = Signal(
+        sig = Signal(
             signal_id=self._new_signal_id(self._today_str()),
             symbol=self.symbol,
             entry_date=self._today_str(),
@@ -320,8 +341,10 @@ class RsiStrategy(BaseStrategy):
             entry_volume=side * self.volume,
             entry_reason=entry_reason,
         )
+        self.signals.append(sig)
+        self._save_signals_bg()
         self._record_signal_event("ENTRY", side, bar.close_price, bar_time, entry_reason)
-        logger.info(f"策略 [{self.strategy_id}] 信号开始: {self.signal}")
+        logger.info(f"策略 [{self.strategy_id}] 信号开始: {sig}")
 
     def _rsi_entry_reason(self, side: int) -> str:
         """RSI开仓条件公式文字（指标图展示用），如：长RSI62.30>50 且 短RSI71.50>55"""

@@ -776,24 +776,25 @@ class BaseStrategy:
         for position in positions:
             await self.strategy_manager.save_strategy_position(position)
 
-    async def execute_signal(self) -> None:
-        """执行信号（支持锁仓模式）"""
-        if not self.signal or self.param is None:
+    async def execute_signals(self) -> None:
+        """
+        信号台账执行引擎（支持锁仓模式）：按信号剩余手数发单——
+        未退出信号补建仓（锁仓下优先激活反向腿），已退出信号补退出（锁仓下反向开仓），
+        每信号互斥（有进行中指令则跳过），未完成部分下次调用自动重试
+        """
+        if self.param is None:
             return
-
-        signal = self.signal
-        if signal.exit_time:
-            # 平仓处理
-            if self.param.lock_position:
-                await self._handle_lock_close(signal)
+        for sig in self.signals:
+            if self._has_pending_signal_cmd(sig.signal_id):
+                continue
+            if sig.exit_date:
+                remaining = self._exit_remaining(sig)
+                if remaining > 0:
+                    await self.send_order_cmds(self._build_exit_cmds(sig, remaining))
             else:
-                await self._handle_normal_close(signal)
-        else:
-            # 开仓处理
-            if self.param.lock_position:
-                await self._handle_lock_open(signal)
-            else:
-                await self._handle_normal_open(signal)
+                remaining = abs(sig.entry_volume) - sig.entry_filled_volume
+                if remaining > 0:
+                    await self.send_order_cmds(self._build_entry_cmds(sig, remaining))
 
     async def close_stale_positions(self) -> None:
         """
@@ -835,205 +836,6 @@ class BaseStrategy:
                     f"与配置合约 {self.symbol} 不一致"
                 )
                 await self.send_order_cmds(cmds)
-
-    async def _handle_normal_close(self, signal: Signal) -> None:
-        """正常模式平仓处理"""
-        if self._has_pending_close_cmd():
-            # 已有进行中的平仓指令
-            return
-
-        position = self.get_position(self.symbol)
-        if not position:
-            logger.error(f"策略 [{self.strategy_id}] 未找到持仓信息: {self.symbol}")
-            return
-
-        pos = position.pos_long if signal.side == 1 else position.pos_short
-        if pos > 0:
-            exit_cmd = OrderCmd(
-                symbol=self.symbol,
-                offset=Offset.CLOSE,
-                direction=Direction.SELL if signal.side == 1 else Direction.BUY,
-                volume=pos,
-                price=0,
-                signal_id=signal.signal_id,
-            )
-            await self.send_order_cmds([exit_cmd])
-
-    async def _handle_lock_close(self, signal: Signal) -> None:
-        """锁仓模式平仓：反向开仓实现锁仓，不平今，保证净头寸为0"""
-        if self._has_pending_cmd():
-            # 已有进行中的平仓指令
-            return
-
-        position = self._get_or_create_position(self.symbol)
-        pos_net = position.pos
-        if pos_net > 0:
-            # 锁仓：净头寸为多，需要开空
-            lock_cmd = OrderCmd(
-                symbol=self.symbol,
-                offset=Offset.OPEN,
-                direction=Direction.SELL,
-                volume=pos_net,
-                price=0,
-            )
-            await self.send_order_cmds([lock_cmd])
-        elif pos_net < 0:
-            # 锁仓：净头寸为空，需要开多
-            lock_cmd = OrderCmd(
-                symbol=self.symbol,
-                offset=Offset.OPEN,
-                direction=Direction.BUY,
-                volume=-pos_net,
-                price=0,
-            )
-            await self.send_order_cmds([lock_cmd])
-
-    async def _handle_normal_open(self, signal: Signal) -> None:
-        """正常模式开仓处理"""
-        if self._has_pending_cmd():
-            return
-
-        position = self._get_or_create_position(self.symbol)
-        pos = position.pos_long if signal.side == 1 else position.pos_short
-        if pos < self.volume:
-            entry_cmd = OrderCmd(
-                symbol=self.symbol,
-                offset=Offset.OPEN,
-                direction=Direction.BUY if signal.side == 1 else Direction.SELL,
-                volume=self.volume - pos,
-                price=0,
-                signal_id=signal.signal_id,
-            )
-            await self.send_order_cmds([entry_cmd])
-
-    async def _handle_lock_open(self, signal: Signal) -> None:
-        """锁仓模式开仓：先平反向昨仓，再开新仓"""
-        if self._has_pending_cmd():
-            return
-
-        position = self._get_or_create_position(self.symbol)
-        cmds: list[OrderCmd] = []
-
-        if signal.side == 1:
-            pos_net = position.pos
-            if pos_net > self.volume:
-                # 净多超过目标手数了，优先平多(昨)，剩余开空
-                target_volume = pos_net - self.volume
-                close_volume = min(target_volume, position.pos_long_yd or 0)
-                open_volume = target_volume - close_volume
-                logger.info(
-                    f"开多，净多头[{pos_net}]超过目标手数[{self.volume}]，优先平多(昨)[{close_volume}]手，剩余开空[{open_volume}]手"
-                )
-                if close_volume > 0:
-                    cmds.append(
-                        OrderCmd(
-                            symbol=self.symbol,
-                            offset=Offset.CLOSE,
-                            direction=Direction.SELL,
-                            volume=close_volume,
-                            price=0,
-                        )
-                    )
-                if open_volume > 0:
-                    cmds.append(
-                        OrderCmd(
-                            symbol=self.symbol,
-                            offset=Offset.OPEN,
-                            direction=Direction.BUY,
-                            volume=open_volume,
-                            price=0,
-                        )
-                    )
-
-            elif position.pos < self.volume:
-                # 净多不足目标手数了，优先平空(昨)，剩余开多
-                target_volume = self.volume - position.pos
-                close_volume = min(target_volume, position.pos_short_yd or 0)
-                open_volume = target_volume - close_volume
-                logger.info(
-                    f"开多，净多头[{position.pos}]不足目标手数[{self.volume}]，优先平空(昨)[{close_volume}]手，剩余开多[{open_volume}]手"
-                )
-                if close_volume > 0:
-                    cmds.append(
-                        OrderCmd(
-                            symbol=self.symbol,
-                            offset=Offset.CLOSE,
-                            direction=Direction.BUY,
-                            volume=close_volume,
-                            price=0,
-                        )
-                    )
-                if open_volume > 0:
-                    cmds.append(
-                        OrderCmd(
-                            symbol=self.symbol,
-                            offset=Offset.OPEN,
-                            direction=Direction.BUY,
-                            volume=open_volume,
-                            price=0,
-                        )
-                    )
-        if signal.side == -1:
-            pos_net = -position.pos
-            if pos_net > self.volume:
-                # 净空超过目标手数了，优先平空(昨)，剩余开多
-                target_volume = pos_net - self.volume
-                close_volume = min(target_volume, position.pos_short_yd or 0)
-                open_volume = target_volume - close_volume
-                logger.info(
-                    f"开空，净空头[{pos_net}]超过目标手数[{self.volume}]，优先平空(昨)[{close_volume}]手，剩余开多[{open_volume}]手"
-                )
-                if close_volume > 0:
-                    cmds.append(
-                        OrderCmd(
-                            symbol=self.symbol,
-                            offset=Offset.CLOSE,
-                            direction=Direction.BUY,
-                            volume=close_volume,
-                            price=0,
-                        )
-                    )
-                if open_volume > 0:
-                    cmds.append(
-                        OrderCmd(
-                            symbol=self.symbol,
-                            offset=Offset.OPEN,
-                            direction=Direction.BUY,
-                            volume=open_volume,
-                            price=0,
-                        )
-                    )
-            elif position.pos > -self.volume:
-                # 净空不足目标手数了，优先平多(昨)，剩余开空
-                target_volume = self.volume - (-position.pos)
-                close_volume = min(target_volume, position.pos_long_yd or 0)
-                open_volume = target_volume - close_volume
-                logger.info(
-                    f"开空，净空头[{pos_net}]不足目标手数[{self.volume}]，优先平多(昨)[{close_volume}]手，剩余开空[{open_volume}]手"
-                )
-                if close_volume > 0:
-                    cmds.append(
-                        OrderCmd(
-                            symbol=self.symbol,
-                            offset=Offset.CLOSE,
-                            direction=Direction.SELL,
-                            volume=close_volume,
-                            price=0,
-                        )
-                    )
-                if open_volume > 0:
-                    cmds.append(
-                        OrderCmd(
-                            symbol=self.symbol,
-                            offset=Offset.OPEN,
-                            direction=Direction.SELL,
-                            volume=open_volume,
-                            price=0,
-                        )
-                    )
-
-        if cmds and len(cmds) > 0:
-            await self.send_order_cmds(cmds)
 
     def _on_cmd_change(self, cmd: OrderCmd) -> None:
         """处理订单状态变化（支持多指令和多合约持仓）"""

@@ -504,87 +504,117 @@ class TestBaseStrategyUpdateSignal:
             strategy.update_signal({"entry_time": "invalid_datetime"})
 
 
-# ==================== TestBaseStrategyExecuteSignal ====================
+# ==================== TestBaseStrategyExecuteSignals ====================
 
 
-class TestBaseStrategyExecuteSignal:
-    """BaseStrategy 信号执行测试"""
+class TestBaseStrategyExecuteSignals:
+    """BaseStrategy 信号台账执行引擎测试"""
 
     @pytest.mark.asyncio
-    async def test_execute_signal_no_signal(self, strategy: BaseStrategy):
+    async def test_execute_signals_no_signal(self, strategy: BaseStrategy):
         """测试无信号时不执行"""
         await strategy.init(datetime.now())
 
-        await strategy.execute_signal()
+        await strategy.execute_signals()
 
         # 验证没有发送订单
         strategy.strategy_manager.send_order_cmd.assert_not_awaited()
 
     @pytest.mark.asyncio
-    async def test_execute_signal_with_exit_signal(self, strategy: BaseStrategy):
-        """测试平仓信号：发送平仓指令"""
+    async def test_execute_signals_entry(self, strategy: BaseStrategy):
+        """测试未建仓信号：发送开仓指令"""
         await strategy.init(datetime.now())
-        strategy._positions["SHFE.rb2505"] = PositionData(
-            symbol="SHFE.rb2505", exchange=Exchange.SHFE, pos_long_td=5
-        )
-        strategy.signal = Signal(entry_volume=1, exit_time=datetime.now().time())
+        strategy.signal = Signal(signal_id="s1", entry_volume=2)
 
-        await strategy.execute_signal()
+        await strategy.execute_signals()
 
-        # 验证发送了平仓指令
         strategy.strategy_manager.send_order_cmd.assert_awaited_once()
-        call_args = strategy.strategy_manager.send_order_cmd.call_args
-        order_cmd = call_args[0][1]
-        assert order_cmd.offset == Offset.CLOSE
-
-    @pytest.mark.asyncio
-    async def test_execute_signal_with_entry_signal(self, strategy: BaseStrategy):
-        """测试开仓信号：发送开仓指令"""
-        await strategy.init(datetime.now())
-        strategy.signal = Signal(entry_volume=1, entry_time=datetime.now().time())
-
-        await strategy.execute_signal()
-
-        # 验证发送了开仓指令
-        strategy.strategy_manager.send_order_cmd.assert_awaited_once()
-        call_args = strategy.strategy_manager.send_order_cmd.call_args
-        order_cmd = call_args[0][1]
+        order_cmd = strategy.strategy_manager.send_order_cmd.call_args[0][1]
         assert order_cmd.offset == Offset.OPEN
+        assert order_cmd.direction == Direction.BUY
+        assert order_cmd.volume == 2
+        assert order_cmd.signal_id == "s1"
 
     @pytest.mark.asyncio
-    async def test_execute_signal_with_pending_close_cmd(self, strategy: BaseStrategy):
-        """测试已有进行中平仓指令时不再重复发平仓"""
+    async def test_execute_signals_exit_close(self, strategy: BaseStrategy):
+        """测试已退出信号（非锁仓模式）：发送平仓指令"""
         await strategy.init(datetime.now())
-        strategy._positions["SHFE.rb2505"] = PositionData(
-            symbol="SHFE.rb2505", exchange=Exchange.SHFE, pos_long_td=5
+        strategy.signal = Signal(
+            signal_id="s1", entry_volume=1, entry_filled_volume=1, exit_date="2026-11-30"
         )
+
+        await strategy.execute_signals()
+
+        strategy.strategy_manager.send_order_cmd.assert_awaited_once()
+        order_cmd = strategy.strategy_manager.send_order_cmd.call_args[0][1]
+        assert order_cmd.offset == Offset.CLOSE
+        assert order_cmd.direction == Direction.SELL
+        assert order_cmd.volume == 1
+        assert order_cmd.signal_id == "s1"
+
+    @pytest.mark.asyncio
+    async def test_execute_signals_exit_lock(self, strategy: BaseStrategy):
+        """测试已退出信号（锁仓模式）：反向开仓代替平仓"""
+        await strategy.init(datetime.now())
+        strategy.param.lock_position = True
+        strategy.signal = Signal(
+            signal_id="s1", entry_volume=1, entry_filled_volume=1, exit_date="2026-11-30"
+        )
+
+        await strategy.execute_signals()
+
+        strategy.strategy_manager.send_order_cmd.assert_awaited_once()
+        order_cmd = strategy.strategy_manager.send_order_cmd.call_args[0][1]
+        assert order_cmd.offset == Offset.OPEN
+        assert order_cmd.direction == Direction.SELL
+        assert order_cmd.volume == 1
+
+    @pytest.mark.asyncio
+    async def test_execute_signals_pending_cmd_mutex(self, strategy: BaseStrategy):
+        """测试同信号有进行中指令时跳过（1:N重试幂等保护）"""
+        await strategy.init(datetime.now())
+        strategy.signal = Signal(signal_id="s1", entry_volume=1)
         pending_cmd = OrderCmd(
             symbol="SHFE.rb2505",
-            direction=Direction.SELL,
-            offset=Offset.CLOSE,
-            volume=5,
+            direction=Direction.BUY,
+            offset=Offset.OPEN,
+            volume=1,
+            signal_id="s1",
         )
         strategy._pending_cmds = [pending_cmd]
-        strategy.signal = Signal(entry_volume=1, exit_time=datetime.now().time())
 
-        await strategy.execute_signal()
+        await strategy.execute_signals()
 
-        # 已有进行中的平仓指令，直接返回
         strategy.strategy_manager.send_order_cmd.assert_not_awaited()
 
     @pytest.mark.asyncio
-    async def test_execute_signal_respects_position_volume(self, strategy: BaseStrategy):
-        """测试持仓数量检查"""
+    async def test_execute_signals_entry_filled_no_resend(self, strategy: BaseStrategy):
+        """测试建仓已全部成交的信号不再重发"""
         await strategy.init(datetime.now())
-        strategy._positions["SHFE.rb2505"] = PositionData(
-            symbol="SHFE.rb2505", exchange=Exchange.SHFE, pos_long_td=5
-        )
-        strategy.signal = Signal(entry_volume=1, entry_time=datetime.now().time())
+        strategy.signal = Signal(signal_id="s1", entry_volume=1, entry_filled_volume=1)
 
-        await strategy.execute_signal()
+        await strategy.execute_signals()
 
-        # 已达到目标持仓，不应再开仓
         strategy.strategy_manager.send_order_cmd.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_execute_signals_exit_partial_resend(self, strategy: BaseStrategy):
+        """测试部分退出的信号补发剩余手数"""
+        await strategy.init(datetime.now())
+        strategy.signal = Signal(
+            signal_id="s1",
+            entry_volume=3,
+            entry_filled_volume=3,
+            exit_date="2026-11-30",
+            exit_filled_volume=1,
+        )
+
+        await strategy.execute_signals()
+
+        strategy.strategy_manager.send_order_cmd.assert_awaited_once()
+        order_cmd = strategy.strategy_manager.send_order_cmd.call_args[0][1]
+        assert order_cmd.offset == Offset.CLOSE
+        assert order_cmd.volume == 2
 
 
 # ==================== TestBaseStrategyOnCmdChange ====================
