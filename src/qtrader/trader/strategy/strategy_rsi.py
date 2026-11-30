@@ -270,7 +270,7 @@ class RsiStrategy(BaseStrategy):
         # 指标采集：当日bar及短周期K线形成时点的RSI值
         if self._is_day_bar(bar):
             rsi_short, rsi_long = self._calc_rsi_pair() if short_bar is not None else (None, None)
-            self.indicator_mgr.record_bar(bar, rsi_short, rsi_long)
+            self.indicator_mgr.record_bar(bar, rsi_short=rsi_short, rsi_long=rsi_long)
 
         # 止盈止损检查
         if self.signal and self.signal.side != 0 and not self.signal.exit_time:

@@ -12,10 +12,41 @@
 
     <el-empty
       v-if="!loading && !hasData"
-      description="暂无指标数据（策略未初始化、非RSI策略或当日无行情）"
+      description="暂无指标数据（策略未初始化、策略不支持或当日无行情）"
       :image-size="60"
     />
     <template v-else>
+      <!-- ASYM模式判定信息 -->
+      <el-descriptions
+        v-if="data && data.mode === 2 && data.summary"
+        :column="isMobile ? 2 : 5"
+        border
+        size="small"
+        class="hv-desc"
+      >
+        <el-descriptions-item label="早盘开/高/低">
+          {{ fmtPrice(data.summary.o) }} / {{ fmtPrice(data.summary.h) }} /
+          {{ fmtPrice(data.summary.low) }}
+        </el-descriptions-item>
+        <el-descriptions-item label="ASYM">
+          {{ data.summary.asym != null ? data.summary.asym.toFixed(6) : '-' }}
+        </el-descriptions-item>
+        <el-descriptions-item label="阈值">
+          +{{ data.params.asym_long_thr }} / -{{ data.params.asym_short_thr }}
+        </el-descriptions-item>
+        <el-descriptions-item label="信号">
+          <el-tag v-if="data.summary.signal === 1" type="danger" size="small">做多</el-tag>
+          <el-tag v-else-if="data.summary.signal === -1" type="primary" size="small">做空</el-tag>
+          <el-tag v-else type="info" size="small">无新仓</el-tag>
+        </el-descriptions-item>
+        <el-descriptions-item label="13:35建仓/14:55退出">
+          {{ fmtEventTime('ENTRY') }} / {{ fmtEventTime('EXIT') }}
+        </el-descriptions-item>
+        <el-descriptions-item v-if="data.summary.reason" label="判定依据" :span="isMobile ? 2 : 5">
+          {{ data.summary.reason }}
+        </el-descriptions-item>
+      </el-descriptions>
+
       <!-- 高波模式判定信息 -->
       <el-descriptions
         v-if="data && data.mode === 1"
@@ -98,6 +129,12 @@ function fmtPrice(v: number | null | undefined): string {
 
 function fmtPct(v: number | null | undefined): string {
   return v != null ? `${(v * 100).toFixed(2)}%` : '-'
+}
+
+/** ASYM面板的事件时间（建仓/退出，未发生显示—） */
+function fmtEventTime(type: 'ENTRY' | 'EXIT'): string {
+  const list = data.value?.events.filter((e) => e.type === type) ?? []
+  return list.length ? list.map((e) => e.time).join(',') : '—'
 }
 
 /** 找 >= t 的最近bar时间（markLine/markArea 的 category 必须精确命中） */
@@ -194,7 +231,11 @@ function renderChart() {
     chartInstance = echarts.init(chartRef.value)
   }
   const option =
-    data.value.mode === 1 ? buildHvOption(data.value) : buildRsiOption(data.value)
+    data.value.mode === 1
+      ? buildHvOption(data.value)
+      : data.value.mode === 2
+        ? buildAsymOption(data.value)
+        : buildRsiOption(data.value)
   chartInstance.setOption(option, true)
   chartInstance.resize()
 }
@@ -376,6 +417,125 @@ function buildHvOption(d: StrategyIndicators): echarts.EChartsOption {
 function handleResize() {
   isMobile.value = window.innerWidth <= 768
   chartInstance?.resize()
+}
+
+/** ASYM模式：K线 + 早盘窗口/判定价格参考线 + ASYM副轴（阈值线） */
+function buildAsymOption(d: StrategyIndicators): echarts.EChartsOption {
+  const times = d.bars.map((b) => b.time)
+  const klineData = d.bars.map((b) => [b.open, b.close, b.low, b.high])
+  const s = d.summary
+
+  // K线参考线：判定用O/H/L + 建仓/退出时点竖线
+  const markLines: any[] = []
+  const refLines: Array<[number | null | undefined, string, string]> = [
+    [s?.o, '#b88230', '早盘开'],
+    [s?.h, '#ec0000', '早盘高'],
+    [s?.low, '#00da3c', '早盘低'],
+  ]
+  for (const [value, color, name] of refLines) {
+    if (value != null) {
+      markLines.push({
+        yAxis: value,
+        lineStyle: { color, type: 'dashed' },
+        label: { formatter: `${name} {c}`, fontSize: 10 },
+      })
+    }
+  }
+  const entryX = nearestTime(times, d.params.entry_time)
+  const exitX = nearestTime(times, d.params.exit_time)
+  if (entryX) {
+    markLines.push({
+      xAxis: entryX,
+      lineStyle: { color: '#409eff', type: 'dashed' },
+      label: { formatter: '建仓', fontSize: 10 },
+    })
+  }
+  if (exitX) {
+    markLines.push({
+      xAxis: exitX,
+      lineStyle: { color: '#909399', type: 'dashed' },
+      label: { formatter: '退出', fontSize: 10 },
+    })
+  }
+
+  // 早盘窗口高亮
+  const winStart = nearestTime(times, d.params.morning_start)
+  const winEnd = nearestTime(times, d.params.morning_end)
+
+  // ASYM阈值线（右轴，markLine不参与自适应需扩展轴范围）
+  const longThr = d.params.asym_long_thr ?? 0
+  const shortThr = d.params.asym_short_thr ?? 0
+  const thrLines = [longThr, -shortThr, 0].map((v) => ({
+    yAxis: v,
+    lineStyle: { color: v === 0 ? '#e4e7ed' : '#c0c4cc', type: 'dashed' as const },
+    label: {
+      formatter: v === 0 ? '0' : `${v > 0 ? '+' : ''}${v}`,
+      fontSize: 10,
+      position: 'insideEndTop' as const,
+    },
+  }))
+
+  return {
+    animation: false,
+    legend: { data: ['K线', 'ASYM'], top: 0 },
+    tooltip: { trigger: 'axis', axisPointer: { type: 'cross' } },
+    grid: [{ left: 60, right: 60, top: 30, bottom: 60 }],
+    xAxis: [{ type: 'category', data: times, gridIndex: 0 }],
+    yAxis: [
+      { scale: true, gridIndex: 0, ...expandPriceAxis(markLines) },
+      {
+        scale: true,
+        gridIndex: 0,
+        position: 'right',
+        splitLine: { show: false },
+        axisLabel: { color: '#909399', formatter: (v: number) => (v * 1000).toFixed(1) },
+        ...expandPriceAxis(thrLines),
+      },
+    ],
+    dataZoom: [
+      { type: 'inside', xAxisIndex: [0] },
+      { type: 'slider', xAxisIndex: [0], bottom: 4 },
+    ],
+    series: [
+      {
+        name: 'K线',
+        type: 'candlestick',
+        data: klineData,
+        itemStyle: {
+          color: '#ec0000',
+          color0: '#00da3c',
+          borderColor: '#8A0000',
+          borderColor0: '#008F28',
+        },
+        markPoint: {
+          symbol: 'circle',
+          symbolSize: 7,
+          label: { show: true, position: 'top', fontSize: 10, formatter: '{b}' },
+          data: buildEventPoints(d),
+        },
+        markLine: { silent: true, symbol: 'none', data: markLines },
+        markArea:
+          winStart && winEnd
+            ? {
+                silent: true,
+                itemStyle: { color: 'rgba(64, 158, 255, 0.06)' },
+                label: { show: true, position: 'insideTop', fontSize: 10, color: '#909399' },
+                data: [[{ name: '早盘窗口', xAxis: winStart }, { xAxis: winEnd }]],
+              }
+            : undefined,
+      },
+      {
+        name: 'ASYM',
+        type: 'line',
+        yAxisIndex: 1,
+        data: d.bars.map((b) => b.asym ?? null),
+        connectNulls: true,
+        showSymbol: false,
+        lineStyle: { width: 1.5, color: '#626aef', opacity: 0.85 },
+        markLine: { silent: true, symbol: 'none', data: thrLines },
+      },
+    ],
+  }
 }
 
 watch(

@@ -627,15 +627,17 @@ export interface UpdateStrategyPositionRequest {
   close_profit_short: number
 }
 
-/** 指标走势数据点（当日M1 bar，RSI值仅在短周期K线形成时点非空） */
+/** 指标走势数据点（当日M1 bar，指标序列值仅在对应时点非空） */
 export interface IndicatorBar {
   time: string
   open: number
   high: number
   low: number
   close: number
-  rsi_short: number | null
-  rsi_long: number | null
+  rsi_short?: number | null
+  rsi_long?: number | null
+  /** ASYM值（早盘窗口内为瞬时值，11:30判定后定格） */
+  asym?: number | null
 }
 
 /** 高波模式09:45判定快照 */
@@ -648,6 +650,17 @@ export interface HvDecision {
   move?: number
   abs_ret15?: number
   side?: number
+  reason?: string
+}
+
+/** ASYM策略信号判定快照（11:30早盘窗口结束后写入） */
+export interface AsymSummary {
+  decided?: boolean
+  o?: number
+  h?: number
+  low?: number
+  asym?: number
+  signal?: number
   reason?: string
 }
 
@@ -664,6 +677,7 @@ export interface IndicatorEvent {
 export interface StrategyIndicators {
   trading_day: string
   symbol: string
+  /** 0=RSI双阈值 1=RSI高波 2=ASYM */
   mode: number
   params: {
     rsi_n?: number
@@ -676,8 +690,15 @@ export interface StrategyIndicators {
     take_profit_pct?: number
     stop_loss_pct?: number
     force_exit_time?: string
+    asym_long_thr?: number
+    asym_short_thr?: number
+    morning_start?: string
+    morning_end?: string
+    entry_time?: string
+    exit_time?: string
   }
   bars: IndicatorBar[]
   hv: HvDecision | null
+  summary: AsymSummary | null
   events: IndicatorEvent[]
 }

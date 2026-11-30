@@ -34,6 +34,7 @@ from qtrader.models.object import BarData, Direction, Offset
 from qtrader.models.po import SystemParamPo
 from qtrader.trader.order_cmd import OrderCmd
 from qtrader.trader.strategy.base_strategy import BaseParam, BaseStrategy
+from qtrader.trader.strategy.indicator_mgr import IndicatorManager
 from qtrader.utils.async_database import fetch_one, get_async_session
 from qtrader.utils.config_loader import StrategyConfig
 from qtrader.utils.logger import get_logger
@@ -52,6 +53,9 @@ VARIETY_THRESHOLDS: dict[str, tuple[float, float]] = {
     "IC": (0.004, 0.006),
     "IM": (0.006, 0.008),
 }
+
+# 指标图模式标识（0/1为RSI双阈值/高波模式）
+INDICATOR_MODE = 2
 
 
 class AsymParam(BaseParam):
@@ -111,6 +115,7 @@ class AsymStrategy(BaseStrategy):
         self._batches: list[AsymBatch] = []
         self._long_thr: float = 0.0
         self._short_thr: float = 0.0
+        self.indicator_mgr = IndicatorManager()
         self._reset_day_state()
         logger.info(f"ASYM策略 [{strategy_id}] 初始化完成")
 
@@ -143,6 +148,19 @@ class AsymStrategy(BaseStrategy):
 
         self._resolve_thresholds()
         self._reset_day_state()
+        self.indicator_mgr.reset(
+            trading_day,
+            self.symbol,
+            INDICATOR_MODE,
+            {
+                "asym_long_thr": self._long_thr,
+                "asym_short_thr": self._short_thr,
+                "morning_start": MORNING_START_BAR.strftime("%H:%M"),
+                "morning_end": MORNING_END_BAR.strftime("%H:%M"),
+                "entry_time": "13:35",
+                "exit_time": "14:55",
+            },
+        )
         await self._load_batches()
 
         due = self._due_batches()
@@ -207,6 +225,9 @@ class AsymStrategy(BaseStrategy):
             if not self._signal_decided and bar_time >= MORNING_END_BAR:
                 self._decide_signal()
 
+            # 指标采集：当日bar及ASYM值（窗口内为瞬时值，判定后定格）
+            self.indicator_mgr.record_bar(bar, digits=6, asym=self._current_asym())
+
             # 13:35建仓（回播enabled=False不发单，批次由数据库恢复）
             if (
                 self.enabled
@@ -222,6 +243,22 @@ class AsymStrategy(BaseStrategy):
         except Exception:
             logger.exception("策略 [{}] on_bar 异常", self.strategy_id)
 
+    def _current_asym(self) -> float | None:
+        """当前ASYM值：判定后取定格值，早盘窗口内取截至当前的瞬时值"""
+        if self._signal_decided:
+            return self._today_asym
+        if self._m_open is None or self._m_high <= 0 or self._m_low <= 0:
+            return None
+        return math.log(self._m_high / self._m_open) + math.log(self._m_low / self._m_open)
+
+    def _signal_reason(self, asym: float) -> str:
+        """信号判定依据文本（满足/未满足的条件）"""
+        if self._today_signal == 1:
+            return f"ASYM {asym:+.6f} > +{self._long_thr:g} → 做多"
+        if self._today_signal == -1:
+            return f"ASYM {asym:+.6f} < -{self._short_thr:g} → 做空"
+        return f"ASYM {asym:+.6f} 未越阈(+{self._long_thr:g}/-{self._short_thr:g}) → 无新仓"
+
     def _decide_signal(self) -> None:
         """早盘窗口结束，计算ASYM并判定当日信号"""
         self._signal_decided = True
@@ -229,16 +266,31 @@ class AsymStrategy(BaseStrategy):
         self._resolve_thresholds()  # 参数热更新后重新解析
         if self._long_thr <= 0 or self._short_thr <= 0:
             logger.error(f"策略 [{self.strategy_id}] 阈值未配置，今日不新增批次")
+            self.indicator_mgr.update_summary(decided=True, signal=0, reason="阈值未配置，无信号")
             return
         if self._m_open is None or self._m_count < MORNING_BARS:
             logger.warning(
                 f"策略 [{self.strategy_id}] 早盘数据不足"
                 f"({self._m_count}/{MORNING_BARS})，今日不新增批次"
             )
+            self.indicator_mgr.update_summary(
+                decided=True,
+                signal=0,
+                reason=f"早盘数据不足({self._m_count}/{MORNING_BARS})，无信号",
+            )
             return
         asym = math.log(self._m_high / self._m_open) + math.log(self._m_low / self._m_open)
         self._today_asym = asym
         self._today_signal = asym_side(asym, self._long_thr, self._short_thr)
+        self.indicator_mgr.update_summary(
+            decided=True,
+            o=self._m_open,
+            h=self._m_high,
+            low=self._m_low,
+            asym=round(asym, 6),
+            signal=self._today_signal,
+            reason=self._signal_reason(asym),
+        )
         logger.info(
             f"策略 [{self.strategy_id}] ASYM判定: O={self._m_open} H={self._m_high} "
             f"L={self._m_low} ASYM={asym:.6f} 阈值(+{self._long_thr}/-{self._short_thr}) "
@@ -271,6 +323,13 @@ class AsymStrategy(BaseStrategy):
         self._batches.append(batch)
         await self._save_batches()
         await self.send_order_cmds([cmd])
+        self.indicator_mgr.record_event(
+            bar.datetime.strftime("%H:%M"),
+            "ENTRY",
+            side,
+            bar.close_price,
+            self._signal_reason(self._today_asym) if self._today_asym is not None else "",
+        )
         logger.info(f"策略 [{self.strategy_id}] 新建批次: {batch}")
 
     async def _exit_due_batches(self, bar: BarData) -> None:
@@ -304,6 +363,12 @@ class AsymStrategy(BaseStrategy):
             batch.exit_price = exit_price
             batch.exit_cmd_id = cmd.cmd_id
             cmds.append(cmd)
+            reason = f"批次{batch.entry_date}到期"
+            if batch.symbol != self.symbol:
+                reason += f"(旧合约{batch.symbol})"
+            self.indicator_mgr.record_event(
+                bar.datetime.strftime("%H:%M"), "EXIT", batch.side, exit_price, reason
+            )
             logger.info(f"策略 [{self.strategy_id}] 批次到期退出: {batch}")
         await self._save_batches()
         await self.send_order_cmds(cmds)
@@ -339,11 +404,16 @@ class AsymStrategy(BaseStrategy):
     def _on_symbol_changed(self, old_symbol: str) -> None:
         """换月清理当日早盘累积（信号口径要求当天主力行情，不可新旧合约混算）"""
         self._reset_day_state()
+        self.indicator_mgr.clear()
         logger.warning(
             f"策略 [{self.strategy_id}] 换月 {old_symbol} -> {self.symbol}，"
             f"当日早盘数据已清空，如需当日信号请回播新主力行情；"
             f"存量批次仍在原入场合约到期退出"
         )
+
+    def get_indicators(self) -> dict[str, Any] | None:
+        """导出当日指标数据（指标走势图）"""
+        return self.indicator_mgr.to_dict()
 
     # ==================== 批次持久化（system_params KV） ====================
 

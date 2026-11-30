@@ -68,12 +68,31 @@ class TestIndicatorManager:
     def test_record_bar_rounds_rsi(self):
         mgr = IndicatorManager()
         mgr.reset(datetime(2026, 9, 3), "IM2603", 0, {})
-        mgr.record_bar(make_bar(datetime(2026, 9, 3, 9, 34), close=101.0), 55.678, None)
+        mgr.record_bar(
+            make_bar(datetime(2026, 9, 3, 9, 34), close=101.0), rsi_short=55.678, rsi_long=None
+        )
         point = mgr.bars[0]
         assert point["time"] == "09:34"
         assert point["close"] == 101.0
         assert point["rsi_short"] == 55.68
         assert point["rsi_long"] is None
+
+    def test_record_bar_custom_series_and_digits(self):
+        """任意命名序列按digits保留精度（ASYM等小量值需6位）"""
+        mgr = IndicatorManager()
+        mgr.reset(datetime(2026, 9, 3), "IC2612", 2, {})
+        mgr.record_bar(make_bar(datetime(2026, 9, 3, 9, 30)), digits=6, asym=0.00441351)
+        mgr.record_bar(make_bar(datetime(2026, 9, 3, 9, 31)), digits=6, asym=None)
+        assert mgr.bars[0]["asym"] == 0.004414
+        assert mgr.bars[1]["asym"] is None
+
+    def test_update_summary_merges_fields(self):
+        mgr = IndicatorManager()
+        mgr.reset(datetime(2026, 9, 3), "IC2612", 2, {})
+        mgr.update_summary(decided=True, signal=1)
+        mgr.update_summary(asym=0.004414)
+        assert mgr.summary == {"decided": True, "signal": 1, "asym": 0.004414}
+        assert mgr.to_dict()["summary"] == mgr.summary
 
     def test_record_bar_dedupes_same_minute(self):
         """回播与实时重叠时同一分钟覆盖而非重复追加"""

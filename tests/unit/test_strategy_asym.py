@@ -451,3 +451,79 @@ class TestReplayAndIdempotency:
         feed_entry_bar(strategy, DAY1)
         assert len(sent_cmds(strategy)) == 1
         assert len(strategy.get_batches()) == 1
+
+
+@pytest.mark.unit
+class TestAsymIndicatorCollect:
+    """指标采集（指标走势图）"""
+
+    def test_bars_recorded_with_running_asym(self, strategy: AsymStrategy):
+        """早盘窗口内记录瞬时ASYM，判定后定格"""
+        start_day(strategy, DAY1)
+        o = 6000.0
+        h = o * math.exp(0.005)
+        feed_morning(strategy, DAY1, o, h, o)
+        d = strategy.get_indicators()
+        assert d is not None and d["mode"] == 2
+        assert d["params"]["asym_long_thr"] == 0.004
+        # 首根bar H=L=O，瞬时ASYM为0
+        assert d["bars"][0]["time"] == "09:30"
+        assert d["bars"][0]["asym"] == 0.0
+        # 第61根冲高后瞬时ASYM=0.005
+        assert d["bars"][60]["asym"] == 0.005
+        # 11:29判定后定格值延续
+        assert d["bars"][-1]["time"] == "11:29"
+        assert d["bars"][-1]["asym"] == 0.005
+
+    def test_summary_and_entry_event(self, strategy: AsymStrategy):
+        """判定快照（O/H/L/ASYM/理由）与建仓事件入图"""
+        start_day(strategy, DAY1)
+        feed_long_morning(strategy, DAY1)
+        summary = strategy.get_indicators()["summary"]
+        assert summary["decided"] is True
+        assert summary["signal"] == 1
+        assert summary["asym"] == 0.005
+        assert "做多" in summary["reason"]
+        assert summary["o"] == 6000.0
+        assert summary["h"] == pytest.approx(6000.0 * math.exp(0.005))
+
+        feed_entry_bar(strategy, DAY1)
+        events = strategy.get_indicators()["events"]
+        assert len(events) == 1
+        assert (events[0]["type"], events[0]["side"], events[0]["time"]) == (
+            "ENTRY",
+            1,
+            "13:34",
+        )
+        assert events[0]["price"] == 6000.0
+        assert "做多" in events[0]["reason"]
+
+    def test_exit_event_next_day(self, strategy: AsymStrategy):
+        """次日到期退出事件含批次建仓日"""
+        start_day(strategy, DAY1)
+        feed_long_morning(strategy, DAY1)
+        feed_entry_bar(strategy, DAY1)
+
+        start_day(strategy, DAY2)  # init重置采集器，退出事件记入次日图表
+        feed_flat_morning(strategy, DAY2)
+        feed_exit_bar(strategy, DAY2)
+        events = strategy.get_indicators()["events"]
+        assert len(events) == 1
+        assert (events[0]["type"], events[0]["side"], events[0]["time"]) == (
+            "EXIT",
+            1,
+            "14:54",
+        )
+        assert "2026-11-23" in events[0]["reason"]
+
+    def test_insufficient_morning_summary(self, strategy: AsymStrategy):
+        """早盘数据不足时快照记录原因，无信号"""
+        start_day(strategy, DAY1)
+        start = DAY1.replace(hour=9, minute=30)
+        for i in range(100):
+            feed(strategy, start + timedelta(minutes=i), 6000.0, high=6030.0)
+        feed_entry_bar(strategy, DAY1)
+        summary = strategy.get_indicators()["summary"]
+        assert summary["decided"] is True
+        assert summary["signal"] == 0
+        assert "数据不足" in summary["reason"]
