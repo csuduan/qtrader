@@ -4,10 +4,12 @@
 """
 
 import asyncio
+import json
 from datetime import datetime, time, timedelta
 from typing import TYPE_CHECKING, Any, cast
 
 from pydantic import BaseModel, Field, computed_field
+from sqlalchemy import select
 
 from qtrader.models.object import (
     BarData,
@@ -18,7 +20,9 @@ from qtrader.models.object import (
     TickData,
     TradeData,
 )
+from qtrader.models.po import SignalPo, SystemParamPo
 from qtrader.trader.order_cmd import OrderCmd
+from qtrader.utils.async_database import fetch_all, fetch_one, get_async_session
 from qtrader.utils.config_loader import StrategyConfig
 from qtrader.utils.logger import get_logger
 
@@ -440,6 +444,266 @@ class BaseStrategy:
         else:
             logger.debug(f"策略 [{self.strategy_id}] 无信号需要清除")
 
+    # ==================== 信号执行引擎（台账制，锁仓交易） ====================
+
+    def _lock_enabled(self) -> bool:
+        """锁仓交易模式"""
+        return bool(self.param and self.param.lock_position)
+
+    def _exit_remaining(self, sig: Signal) -> int:
+        """信号待退出手数（实际建仓成交 - 已退出成交）"""
+        return sig.entry_filled_volume - sig.exit_filled_volume
+
+    def _active_used(self, symbol: str) -> tuple[int, int]:
+        """未了结信号占用的多/空手数（持仓中超出部分即锁对子腿）"""
+        long_used = short_used = 0
+        for s in self.signals:
+            if s.symbol != symbol:
+                continue
+            rem = self._exit_remaining(s)
+            if rem <= 0:
+                continue
+            if s.side == 1:
+                long_used += rem
+            else:
+                short_used += rem
+        return long_used, short_used
+
+    def _build_entry_cmds(self, sig: Signal, remaining: int) -> list[OrderCmd]:
+        """
+        建仓指令：锁仓模式下优先平锁对子反向腿激活（昨仓按普通平仓费），不足再开仓
+
+        平空与开多同为BUY、平多与开空同为SELL，仅开平标志不同。
+        建仓在当日首笔交易时点，本策略当日尚无开仓，激活腿按普通平仓费。
+        已知暴露（暂不处理）：若账户其他策略/手动单当日已在同合约同方向开仓，
+        激活平仓会被认定平今；彻底解法为激活前查账户级今仓（pos_td==0才激活）。
+        """
+        direction = Direction.BUY if sig.side == 1 else Direction.SELL
+        close_vol = 0
+        if self._lock_enabled():
+            position = self._get_or_create_position(sig.symbol)
+            long_used, short_used = self._active_used(sig.symbol)
+            if sig.side == 1:
+                activatable = max(0, (position.pos_short or 0) - short_used)
+            else:
+                activatable = max(0, (position.pos_long or 0) - long_used)
+            close_vol = min(remaining, activatable)
+            if close_vol > 0:
+                logger.info(f"策略 [{self.strategy_id}] 锁仓激活: 平反向腿{close_vol}手代替开仓")
+        cmds: list[OrderCmd] = []
+        if close_vol > 0:
+            cmds.append(
+                OrderCmd(
+                    symbol=sig.symbol,
+                    offset=Offset.CLOSE,
+                    direction=direction,
+                    volume=close_vol,
+                    price=0,
+                    signal_id=sig.signal_id,
+                )
+            )
+        if remaining - close_vol > 0:
+            cmds.append(
+                OrderCmd(
+                    symbol=sig.symbol,
+                    offset=Offset.OPEN,
+                    direction=direction,
+                    volume=remaining - close_vol,
+                    price=0,
+                    signal_id=sig.signal_id,
+                )
+            )
+        return cmds
+
+    def _build_exit_cmds(self, sig: Signal, remaining: int) -> list[OrderCmd]:
+        """
+        退出指令：锁仓模式一律反向开仓锁仓（开仓永不收平今费，无需判断当日开平额度；
+        锁对子由后续入场激活或清理消耗）；非锁仓模式直接平仓
+
+        平多与开空同为SELL、平空与开多同为BUY，仅开平标志不同。
+        """
+        direction = Direction.SELL if sig.side == 1 else Direction.BUY
+        offset = Offset.CLOSE
+        if self._lock_enabled():
+            offset = Offset.OPEN
+            logger.info(
+                f"策略 [{self.strategy_id}] 锁仓退出: {sig.signal_id} 反向开仓{remaining}手代替平仓"
+            )
+        return [
+            OrderCmd(
+                symbol=sig.symbol,
+                offset=offset,
+                direction=direction,
+                volume=remaining,
+                price=0,
+                signal_id=sig.signal_id,
+            )
+        ]
+
+    async def _cleanup_residual_pairs(self) -> None:
+        """锁仓模式：今日无信号时平掉残留锁对子双腿（本策略当日无交易，按普通平仓费）"""
+        if not self._lock_enabled():
+            return
+        today = self._today_str()
+        if any(s.entry_date == today for s in self.signals):
+            # 今日有信号：对子反向腿留待入场激活，不可在此平掉
+            return
+        if self._has_pending_cmd():
+            return
+        position = self.get_position(self.symbol)
+        if not position:
+            return
+        long_used, short_used = self._active_used(self.symbol)
+        close_long = max(0, (position.pos_long or 0) - long_used)
+        close_short = max(0, (position.pos_short or 0) - short_used)
+        cmds: list[OrderCmd] = []
+        if close_long > 0:
+            cmds.append(
+                OrderCmd(
+                    symbol=self.symbol,
+                    offset=Offset.CLOSE,
+                    direction=Direction.SELL,
+                    volume=close_long,
+                    price=0,
+                )
+            )
+        if close_short > 0:
+            cmds.append(
+                OrderCmd(
+                    symbol=self.symbol,
+                    offset=Offset.CLOSE,
+                    direction=Direction.BUY,
+                    volume=close_short,
+                    price=0,
+                )
+            )
+        if cmds:
+            logger.info(
+                f"策略 [{self.strategy_id}] 清理残留锁对子: 平多{close_long}手 平空{close_short}手"
+            )
+            await self.send_order_cmds(cmds)
+
+    # ==================== 信号持久化（signals表 + 旧版KV迁移） ====================
+
+    def _signals_key(self) -> str:
+        """旧版KV迁移读取用的key（子类可覆盖为历史key）"""
+        return f"strategy_signals.{self.strategy_id}"
+
+    def _account_id(self) -> str | None:
+        if self.strategy_manager and self.strategy_manager.trading_engine:
+            return self.strategy_manager.trading_engine.account_id
+        return None
+
+    @staticmethod
+    def _po_to_signal(row: SignalPo) -> Signal:
+        """signals表行 → Signal"""
+        return Signal(
+            signal_id=row.signal_id,
+            symbol=row.symbol,
+            entry_date=row.entry_date,
+            entry_time=row.entry_time,
+            entry_volume=row.entry_volume,
+            entry_price=row.entry_price,
+            entry_reason=row.entry_reason,
+            entry_fill_price=row.entry_fill_price,
+            entry_filled_volume=row.entry_filled_volume,
+            exit_date=row.exit_date,
+            exit_time=row.exit_time,
+            exit_price=row.exit_price,
+            exit_reason=row.exit_reason,
+            exit_fill_price=row.exit_fill_price,
+            exit_filled_volume=row.exit_filled_volume,
+        )
+
+    @staticmethod
+    def _signal_values(sig: Signal) -> dict[str, Any]:
+        """Signal → signals表字段值（side/status为派生字段不落库）"""
+        return sig.model_dump(exclude={"side", "status"})
+
+    def _signal_from_dict(self, d: dict[str, Any]) -> Signal:
+        """旧版KV信号反序列化（子类可重写兼容历史格式）"""
+        return Signal(**d)
+
+    def _parse_payload(self, raw: str) -> list[Signal]:
+        """解析旧版KV内容中的信号（兼容纯列表与dict格式），仅用于迁移"""
+        payload = json.loads(raw)
+        if isinstance(payload, list):
+            return [self._signal_from_dict(d) for d in payload]
+        return [self._signal_from_dict(d) for d in payload.get("signals", [])]
+
+    def _signal_stmt(self, account_id: str) -> Any:
+        return select(SignalPo).filter(
+            SignalPo.account_id == account_id,
+            SignalPo.strategy_id == self.strategy_id,
+        )
+
+    async def _load_signals(self) -> None:
+        """从signals表恢复信号；表空时回退旧版KV并迁移"""
+        self.signals = []
+        account_id = self._account_id()
+        if not account_id:
+            return
+        try:
+            async with get_async_session() as session:
+                rows = await fetch_all(session, self._signal_stmt(account_id))
+                self.signals = [self._po_to_signal(r) for r in rows]
+                kv = await fetch_one(
+                    session,
+                    select(SystemParamPo).filter(
+                        SystemParamPo.account_id == account_id,
+                        SystemParamPo.param_key == self._signals_key(),
+                    ),
+                )
+                legacy = self._parse_payload(kv.param_value) if kv and kv.param_value else []
+            migrated = not self.signals and bool(legacy)
+            if migrated:
+                self.signals = legacy
+                await self._save_signals()
+                logger.info(f"策略 [{self.strategy_id}] 信号已从KV迁移至signals表")
+            if self.signals:
+                open_count = sum(1 for s in self.signals if not s.is_exit_done())
+                logger.info(
+                    f"策略 [{self.strategy_id}] 恢复信号 {len(self.signals)} 条（未了结 {open_count}）"
+                )
+        except Exception:
+            logger.exception("策略 [{}] 加载信号失败", self.strategy_id)
+
+    async def _save_signals(self) -> None:
+        """持久化信号到signals表（按signal_id更新或插入）"""
+        account_id = self._account_id()
+        if not account_id:
+            return
+        try:
+            async with get_async_session() as session:
+                rows = await fetch_all(session, self._signal_stmt(account_id))
+                existing = {r.signal_id: r for r in rows}
+                for sig in self.signals:
+                    values = self._signal_values(sig)
+                    row = existing.get(sig.signal_id)
+                    if row:
+                        for key, value in values.items():
+                            setattr(row, key, value)
+                    else:
+                        session.add(
+                            SignalPo(
+                                account_id=account_id,
+                                strategy_id=self.strategy_id,
+                                **values,
+                            )
+                        )
+        except Exception:
+            logger.exception("策略 [{}] 保存信号失败", self.strategy_id)
+
+    def _save_signals_bg(self) -> None:
+        """后台异步保存信号（供同步回调使用）"""
+        try:
+            loop = asyncio.get_running_loop()
+            task = loop.create_task(self._save_signals())
+            self._bg_tasks.add(task)
+            task.add_done_callback(self._bg_tasks.discard)
+        except RuntimeError:
+            logger.warning(f"策略 [{self.strategy_id}] 无事件循环，跳过信号保存")
+
     # ==================== 持仓管理（支持多合约）====================
 
     def _get_or_create_position(self, symbol: str) -> PositionData:
@@ -848,7 +1112,8 @@ class BaseStrategy:
         self._on_signal_fill(sig, cmd)
 
     def _on_signal_fill(self, sig: Signal, cmd: OrderCmd) -> None:
-        """信号成交回填钩子（子类重写，如持久化信号状态）"""
+        """信号成交回填钩子：持久化信号台账（子类可重写追加逻辑）"""
+        self._save_signals_bg()
 
     def get_trading_status(self) -> str:
         """是否正在交易中(开仓中，平仓中)"""

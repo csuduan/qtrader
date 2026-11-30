@@ -39,21 +39,15 @@ IM：ASYM > +0.006 做多，ASYM < -0.008 做空；
 周末/节假日自动顺延，无需交易日历。
 """
 
-import asyncio
-import json
 import math
 from datetime import datetime, time
 from typing import Any
 
 from pydantic import Field
-from sqlalchemy import select
 
-from qtrader.models.object import BarData, Direction, Offset
-from qtrader.models.po import SignalPo, SystemParamPo
-from qtrader.trader.order_cmd import OrderCmd
+from qtrader.models.object import BarData
 from qtrader.trader.strategy.base_strategy import BaseParam, BaseStrategy, Signal
 from qtrader.trader.strategy.indicator_mgr import IndicatorManager
-from qtrader.utils.async_database import fetch_all, fetch_one, get_async_session
 from qtrader.utils.config_loader import StrategyConfig
 from qtrader.utils.logger import get_logger
 
@@ -182,10 +176,6 @@ class AsymStrategy(BaseStrategy):
         else:
             logger.info(f"策略 [{self.strategy_id}] ASYM阈值: +{self._long_thr}/-{self._short_thr}")
 
-    def _exit_remaining(self, sig: Signal) -> int:
-        """信号待平仓手数（实际建仓成交 - 已平仓成交）"""
-        return sig.entry_filled_volume - sig.exit_filled_volume
-
     def _due_signals(self) -> list[Signal]:
         """今日到期的未了结信号（建仓日早于今日，周末/节假日由init自然顺延）"""
         today = self._today_str()
@@ -199,25 +189,6 @@ class AsymStrategy(BaseStrategy):
         """今日已建的信号（每交易日最多一条）"""
         today = self._today_str()
         return next((s for s in self.signals if s.entry_date == today), None)
-
-    def _lock_enabled(self) -> bool:
-        """锁仓交易模式"""
-        return bool(self.param and self.param.lock_position)
-
-    def _active_used(self, symbol: str) -> tuple[int, int]:
-        """未了结信号占用的多/空手数（持仓中超出部分即锁对子腿）"""
-        long_used = short_used = 0
-        for s in self.signals:
-            if s.symbol != symbol:
-                continue
-            rem = self._exit_remaining(s)
-            if rem <= 0:
-                continue
-            if s.side == 1:
-                long_used += rem
-            else:
-                short_used += rem
-        return long_used, short_used
 
     async def on_bar(self, bar: BarData) -> None:
         """K线行情回调（仅接收当前主力合约bar）"""
@@ -353,52 +324,6 @@ class AsymStrategy(BaseStrategy):
         await self.send_order_cmds(cmds)
         logger.info(f"策略 [{self.strategy_id}] 发出建仓指令: {sig.signal_id} {remaining}手")
 
-    def _build_entry_cmds(self, sig: Signal, remaining: int) -> list[OrderCmd]:
-        """
-        建仓指令：锁仓模式下优先平锁对子反向腿激活（昨仓按普通平仓费），不足再开仓
-
-        平空与开多同为BUY、平多与开空同为SELL，仅开平标志不同。
-        建仓在当日首笔交易时点，本策略当日尚无开仓，激活腿按普通平仓费。
-        已知暴露（暂不处理）：若账户其他策略/手动单当日已在同合约同方向开仓，
-        激活平仓会被认定平今；彻底解法为激活前查账户级今仓（pos_td==0才激活）。
-        """
-        direction = Direction.BUY if sig.side == 1 else Direction.SELL
-        close_vol = 0
-        if self._lock_enabled():
-            position = self._get_or_create_position(sig.symbol)
-            long_used, short_used = self._active_used(sig.symbol)
-            if sig.side == 1:
-                activatable = max(0, (position.pos_short or 0) - short_used)
-            else:
-                activatable = max(0, (position.pos_long or 0) - long_used)
-            close_vol = min(remaining, activatable)
-            if close_vol > 0:
-                logger.info(f"策略 [{self.strategy_id}] 锁仓激活: 平反向腿{close_vol}手代替开仓")
-        cmds: list[OrderCmd] = []
-        if close_vol > 0:
-            cmds.append(
-                OrderCmd(
-                    symbol=sig.symbol,
-                    offset=Offset.CLOSE,
-                    direction=direction,
-                    volume=close_vol,
-                    price=0,
-                    signal_id=sig.signal_id,
-                )
-            )
-        if remaining - close_vol > 0:
-            cmds.append(
-                OrderCmd(
-                    symbol=sig.symbol,
-                    offset=Offset.OPEN,
-                    direction=direction,
-                    volume=remaining - close_vol,
-                    price=0,
-                    signal_id=sig.signal_id,
-                )
-            )
-        return cmds
-
     async def _ensure_exits(self, bar: BarData) -> None:
         """14:55退出到期信号（各信号在原入场合约退出，未成交后续bar重发）"""
         today = self._today_str()
@@ -442,78 +367,7 @@ class AsymStrategy(BaseStrategy):
             cmds = self._build_exit_cmds(sig, remaining)
             await self._save_signals()
             await self.send_order_cmds(cmds)
-        await self._cleanup_residual_pairs(bar)
-
-    def _build_exit_cmds(self, sig: Signal, remaining: int) -> list[OrderCmd]:
-        """
-        退出指令：锁仓模式一律反向开仓锁仓（开仓永不收平今费，无需判断当日开平额度；
-        锁对子由次日入场激活或无信号日清理消耗）；非锁仓模式直接平仓
-
-        平多与开空同为SELL、平空与开多同为BUY，仅开平标志不同。
-        """
-        direction = Direction.SELL if sig.side == 1 else Direction.BUY
-        offset = Offset.CLOSE
-        if self._lock_enabled():
-            offset = Offset.OPEN
-            logger.info(
-                f"策略 [{self.strategy_id}] 锁仓退出: {sig.signal_id} 反向开仓{remaining}手代替平仓"
-            )
-        return [
-            OrderCmd(
-                symbol=sig.symbol,
-                offset=offset,
-                direction=direction,
-                volume=remaining,
-                price=0,
-                signal_id=sig.signal_id,
-            )
-        ]
-
-    async def _cleanup_residual_pairs(self, bar: BarData) -> None:
-        """锁仓模式：无信号日平掉残留锁对子双腿（本策略当日无交易，按普通平仓费）"""
-        if not self._lock_enabled():
-            return
-        if self._today_signal_record() is not None:
-            # 今日有信号：对子反向腿留待入场激活，不可在此平掉
-            return
-        if self._has_pending_cmd():
-            return
-        position = self.get_position(self.symbol)
-        if not position:
-            return
-        long_used, short_used = self._active_used(self.symbol)
-        close_long = max(0, (position.pos_long or 0) - long_used)
-        close_short = max(0, (position.pos_short or 0) - short_used)
-        cmds: list[OrderCmd] = []
-        if close_long > 0:
-            cmds.append(
-                OrderCmd(
-                    symbol=self.symbol,
-                    offset=Offset.CLOSE,
-                    direction=Direction.SELL,
-                    volume=close_long,
-                    price=0,
-                )
-            )
-        if close_short > 0:
-            cmds.append(
-                OrderCmd(
-                    symbol=self.symbol,
-                    offset=Offset.CLOSE,
-                    direction=Direction.BUY,
-                    volume=close_short,
-                    price=0,
-                )
-            )
-        if cmds:
-            logger.info(
-                f"策略 [{self.strategy_id}] 清理残留锁对子: 平多{close_long}手 平空{close_short}手"
-            )
-            await self.send_order_cmds(cmds)
-
-    def _on_signal_fill(self, sig: Signal, cmd: OrderCmd) -> None:
-        """信号成交回填：持久化信号状态"""
-        self._save_signals_bg()
+        await self._cleanup_residual_pairs()
 
     async def close_stale_positions(self) -> None:
         """平遗留持仓：未了结信号覆盖的旧合约属正常隔夜持仓，不在此平仓"""
@@ -550,15 +404,10 @@ class AsymStrategy(BaseStrategy):
         """导出当日指标数据（指标走势图）"""
         return self.indicator_mgr.to_dict()
 
-    # ==================== 信号持久化（signals表 + system_params开平计数） ====================
+    # ==================== 旧版持久化格式兼容（迁移用，其余见基类） ====================
 
     def _signals_key(self) -> str:
         return f"asym_batches.{self.strategy_id}"
-
-    def _account_id(self) -> str | None:
-        if self.strategy_manager and self.strategy_manager.trading_engine:
-            return self.strategy_manager.trading_engine.account_id
-        return None
 
     def _signal_from_dict(self, d: dict[str, Any]) -> Signal:
         """反序列化信号，兼容旧AsymBatch格式（side/volume/status字段）"""
@@ -581,110 +430,3 @@ class AsymStrategy(BaseStrategy):
         )
         logger.info(f"策略 [{self.strategy_id}] 旧批次格式已迁移: {sig.signal_id}")
         return sig
-
-    @staticmethod
-    def _po_to_signal(row: SignalPo) -> Signal:
-        """signals表行 → Signal"""
-        return Signal(
-            signal_id=row.signal_id,
-            symbol=row.symbol,
-            entry_date=row.entry_date,
-            entry_time=row.entry_time,
-            entry_volume=row.entry_volume,
-            entry_price=row.entry_price,
-            entry_reason=row.entry_reason,
-            entry_fill_price=row.entry_fill_price,
-            entry_filled_volume=row.entry_filled_volume,
-            exit_date=row.exit_date,
-            exit_time=row.exit_time,
-            exit_price=row.exit_price,
-            exit_reason=row.exit_reason,
-            exit_fill_price=row.exit_fill_price,
-            exit_filled_volume=row.exit_filled_volume,
-        )
-
-    @staticmethod
-    def _signal_values(sig: Signal) -> dict[str, Any]:
-        """Signal → signals表字段值（side/status为派生字段不落库）"""
-        return sig.model_dump(exclude={"side", "status"})
-
-    def _parse_payload(self, raw: str) -> list[Signal]:
-        """解析旧版KV内容中的信号（兼容纯列表与dict格式），仅用于迁移"""
-        payload = json.loads(raw)
-        if isinstance(payload, list):
-            return [self._signal_from_dict(d) for d in payload]
-        return [self._signal_from_dict(d) for d in payload.get("signals", [])]
-
-    def _signal_stmt(self, account_id: str) -> Any:
-        return select(SignalPo).filter(
-            SignalPo.account_id == account_id,
-            SignalPo.strategy_id == self.strategy_id,
-        )
-
-    async def _load_signals(self) -> None:
-        """从signals表恢复信号；表空时回退旧版KV并迁移"""
-        self.signals = []
-        account_id = self._account_id()
-        if not account_id:
-            return
-        try:
-            async with get_async_session() as session:
-                rows = await fetch_all(session, self._signal_stmt(account_id))
-                self.signals = [self._po_to_signal(r) for r in rows]
-                kv = await fetch_one(
-                    session,
-                    select(SystemParamPo).filter(
-                        SystemParamPo.account_id == account_id,
-                        SystemParamPo.param_key == self._signals_key(),
-                    ),
-                )
-                legacy = self._parse_payload(kv.param_value) if kv and kv.param_value else []
-            migrated = not self.signals and bool(legacy)
-            if migrated:
-                self.signals = legacy
-                await self._save_signals()
-                logger.info(f"策略 [{self.strategy_id}] 信号已从KV迁移至signals表")
-            if self.signals:
-                open_count = sum(1 for s in self.signals if not s.is_exit_done())
-                logger.info(
-                    f"策略 [{self.strategy_id}] 恢复信号 {len(self.signals)} 条"
-                    f"（未了结 {open_count}）"
-                )
-        except Exception:
-            logger.exception("策略 [{}] 加载信号失败", self.strategy_id)
-
-    async def _save_signals(self) -> None:
-        """持久化信号到signals表（按signal_id更新或插入）"""
-        account_id = self._account_id()
-        if not account_id:
-            return
-        try:
-            async with get_async_session() as session:
-                rows = await fetch_all(session, self._signal_stmt(account_id))
-                existing = {r.signal_id: r for r in rows}
-                for sig in self.signals:
-                    values = self._signal_values(sig)
-                    row = existing.get(sig.signal_id)
-                    if row:
-                        for key, value in values.items():
-                            setattr(row, key, value)
-                    else:
-                        session.add(
-                            SignalPo(
-                                account_id=account_id,
-                                strategy_id=self.strategy_id,
-                                **values,
-                            )
-                        )
-        except Exception:
-            logger.exception("策略 [{}] 保存信号失败", self.strategy_id)
-
-    def _save_signals_bg(self) -> None:
-        """后台异步保存信号（供同步回调使用）"""
-        try:
-            loop = asyncio.get_running_loop()
-            task = loop.create_task(self._save_signals())
-            self._bg_tasks.add(task)
-            task.add_done_callback(self._bg_tasks.discard)
-        except RuntimeError:
-            logger.warning(f"策略 [{self.strategy_id}] 无事件循环，跳过信号保存")
