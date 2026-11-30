@@ -540,49 +540,6 @@ class BaseStrategy:
             )
         ]
 
-    async def _cleanup_residual_pairs(self) -> None:
-        """锁仓模式：今日无信号时平掉残留锁对子双腿（本策略当日无交易，按普通平仓费）"""
-        if not self._lock_enabled():
-            return
-        today = self._today_str()
-        if any(s.entry_date == today for s in self.signals):
-            # 今日有信号：对子反向腿留待入场激活，不可在此平掉
-            return
-        if self._has_pending_cmd():
-            return
-        position = self.get_position(self.symbol)
-        if not position:
-            return
-        long_used, short_used = self._active_used(self.symbol)
-        close_long = max(0, (position.pos_long or 0) - long_used)
-        close_short = max(0, (position.pos_short or 0) - short_used)
-        cmds: list[OrderCmd] = []
-        if close_long > 0:
-            cmds.append(
-                OrderCmd(
-                    symbol=self.symbol,
-                    offset=Offset.CLOSE,
-                    direction=Direction.SELL,
-                    volume=close_long,
-                    price=0,
-                )
-            )
-        if close_short > 0:
-            cmds.append(
-                OrderCmd(
-                    symbol=self.symbol,
-                    offset=Offset.CLOSE,
-                    direction=Direction.BUY,
-                    volume=close_short,
-                    price=0,
-                )
-            )
-        if cmds:
-            logger.info(
-                f"策略 [{self.strategy_id}] 清理残留锁对子: 平多{close_long}手 平空{close_short}手"
-            )
-            await self.send_order_cmds(cmds)
-
     # ==================== 信号持久化（signals表 + 旧版KV迁移） ====================
 
     def _signals_key(self) -> str:

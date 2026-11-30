@@ -520,12 +520,9 @@ class TestSignalCmdRetry:
         assert sig["exit_filled_volume"] == 1
         assert sig["exit_fill_price"] == 6010.0
 
-        # 无信号日：退出锁仓成交后，残留锁对子（多1空1）由清理指令平掉
+        # 无信号日：退出锁仓成交后锁对子（多1空1）净0保留，不再发清理指令
         feed(strategy, DAY2.replace(hour=14, minute=56), 6011.0)
-        cmds = sent_cmds(strategy)
-        assert len(cmds) == 4
-        assert (cmds[2].offset, cmds[2].direction) == (Offset.CLOSE, Direction.SELL)
-        assert (cmds[3].offset, cmds[3].direction) == (Offset.CLOSE, Direction.BUY)
+        assert len(sent_cmds(strategy)) == 2
 
     def test_entry_no_retry_while_cmd_pending(self, strategy: AsymStrategy):
         """建仓cmd进行中（未完结）时后续bar不重复发单"""
@@ -621,7 +618,7 @@ class TestAsymIndicatorCollect:
 
 @pytest.mark.unit
 class TestLockTrading:
-    """锁仓交易：恒锁退出（开仓永不收平今费）、入场激活、无信号日清理"""
+    """锁仓交易：恒锁退出（开仓永不收平今费）、入场激活、锁对子净0保留"""
 
     def _two_lock_days(self, strategy: AsymStrategy) -> None:
         """DAY1/DAY2连续做多：DAY2退出锁仓，形成 多2空1（锁对子+DAY2批次）"""
@@ -672,8 +669,8 @@ class TestLockTrading:
         p = strategy.get_position("IC2612")
         assert p is not None and (p.pos_long, p.pos_short) == (2, 1)
 
-    def test_no_signal_day_cleans_residual_pair(self, strategy: AsymStrategy):
-        """无信号日：到期批次锁仓退出后，残留锁对子双腿清理归零"""
+    def test_no_signal_day_keeps_residual_pair(self, strategy: AsymStrategy):
+        """无信号日：到期批次锁仓退出后，锁对子净0保留不清理（后续入场激活消耗）"""
         self._two_lock_days(strategy)
 
         start_day(strategy, DAY3)
@@ -681,33 +678,16 @@ class TestLockTrading:
         feed_flat_morning(strategy, DAY3)
         feed_exit_bar(strategy, DAY3)
         cmds = sent_cmds(strategy)
-        # 先锁仓退到期批次（开空1）；清理与进行中指令互斥，本bar不发
         assert len(cmds) == 1
         assert (cmds[0].offset, cmds[0].direction) == (Offset.OPEN, Direction.SELL)
         fill(strategy, cmds[0], 6030.0)
 
-        # 下一根bar清理残留锁对子：持仓 多2空2 全部平掉
-        feed(strategy, DAY3.replace(hour=14, minute=55), 6031.0)
-        cmds = sent_cmds(strategy)
-        assert len(cmds) == 3
-        assert (cmds[1].offset, cmds[1].direction, cmds[1].volume) == (
-            Offset.CLOSE,
-            Direction.SELL,
-            2,
-        )
-        assert (cmds[2].offset, cmds[2].direction, cmds[2].volume) == (
-            Offset.CLOSE,
-            Direction.BUY,
-            2,
-        )
-        fill(strategy, cmds[1], 6031.0)
-        fill(strategy, cmds[2], 6031.0)
+        # 持仓 多2空2 净0保留，后续bar不再发单
         p = strategy.get_position("IC2612")
-        assert p is not None and (p.pos_long, p.pos_short) == (0, 0)
-
-        # 对子清空后不再发单
+        assert p is not None and (p.pos_long, p.pos_short) == (2, 2)
+        feed(strategy, DAY3.replace(hour=14, minute=55), 6031.0)
         feed(strategy, DAY3.replace(hour=14, minute=56), 6032.0)
-        assert len(sent_cmds(strategy)) == 3
+        assert len(sent_cmds(strategy)) == 1
 
     def test_lock_disabled_keeps_direct_close(self, strategy: AsymStrategy):
         """lock_position=False：保持直接平仓旧行为"""
