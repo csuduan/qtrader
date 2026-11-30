@@ -9,7 +9,7 @@ from datetime import datetime, time, timedelta
 from typing import TYPE_CHECKING, Any, cast
 
 from pydantic import BaseModel, Field, computed_field
-from sqlalchemy import select
+from sqlalchemy import delete, select
 
 from qtrader.models.object import (
     BarData,
@@ -370,7 +370,7 @@ class BaseStrategy:
 
     def update_signal(self, data: dict[str, Any]) -> None:
         """
-        更新策略信号（只更新内存，不写入文件）
+        更新策略信号（内存更新后异步落库signals表）
 
         Args:
             data: 要更新的信号字典，带 signal_id 时定位对应信号，否则更新最新一条
@@ -413,11 +413,12 @@ class BaseStrategy:
                     value = time.fromisoformat(value) if value else None
                 setattr(sig, key, value)
 
+        self._save_signals_bg()
         logger.info(f"策略 [{self.strategy_id}] 信号已更新: side={sig.side}")
 
     def add_signal(self, data: dict[str, Any]) -> None:
         """
-        添加一条新信号（只更新内存，不写入文件）
+        添加一条新信号（内存更新后随 update_signal 异步落库）
 
         Args:
             data: 信号字段字典（无需 signal_id，自动生成）
@@ -437,10 +438,11 @@ class BaseStrategy:
         logger.info(f"策略 [{self.strategy_id}] 信号已添加: {sig.signal_id}")
 
     def clear_signal(self) -> None:
-        """清除策略信号（无信号状态）"""
+        """清除策略信号（无信号状态），同步删除signals表记录（否则重启后复活）"""
         if self.signal:
             logger.info(f"策略 [{self.strategy_id}] 信号已清除 (原信号: {self.signal})")
             self.signal = None
+            self._delete_signals_bg()
         else:
             logger.debug(f"策略 [{self.strategy_id}] 无信号需要清除")
 
@@ -588,11 +590,15 @@ class BaseStrategy:
             return [self._signal_from_dict(d) for d in payload]
         return [self._signal_from_dict(d) for d in payload.get("signals", [])]
 
-    def _signal_stmt(self, account_id: str) -> Any:
-        return select(SignalPo).filter(
+    def _signal_filter(self, account_id: str) -> tuple[Any, Any]:
+        """本策略信号的过滤条件（查询/删除共用）"""
+        return (
             SignalPo.account_id == account_id,
             SignalPo.strategy_id == self.strategy_id,
         )
+
+    def _signal_stmt(self, account_id: str) -> Any:
+        return select(SignalPo).filter(*self._signal_filter(account_id))
 
     async def _load_signals(self) -> None:
         """从signals表恢复信号；表空时回退旧版KV并迁移"""
@@ -660,6 +666,27 @@ class BaseStrategy:
             task.add_done_callback(self._bg_tasks.discard)
         except RuntimeError:
             logger.warning(f"策略 [{self.strategy_id}] 无事件循环，跳过信号保存")
+
+    async def _delete_signals(self) -> None:
+        """删除本策略全部信号记录（clear_signal用，upsert删不掉消失的行）"""
+        account_id = self._account_id()
+        if not account_id:
+            return
+        try:
+            async with get_async_session() as session:
+                await session.execute(delete(SignalPo).filter(*self._signal_filter(account_id)))
+        except Exception:
+            logger.exception("策略 [{}] 删除信号记录失败", self.strategy_id)
+
+    def _delete_signals_bg(self) -> None:
+        """后台异步删除信号记录（供同步回调使用）"""
+        try:
+            loop = asyncio.get_running_loop()
+            task = loop.create_task(self._delete_signals())
+            self._bg_tasks.add(task)
+            task.add_done_callback(self._bg_tasks.discard)
+        except RuntimeError:
+            logger.warning(f"策略 [{self.strategy_id}] 无事件循环，跳过信号删除")
 
     # ==================== 持仓管理（支持多合约）====================
 

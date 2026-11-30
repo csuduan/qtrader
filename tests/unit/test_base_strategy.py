@@ -503,6 +503,45 @@ class TestBaseStrategyUpdateSignal:
         with pytest.raises(ValueError):
             strategy.update_signal({"entry_time": "invalid_datetime"})
 
+    def test_update_signal_persists(self, strategy: BaseStrategy, monkeypatch):
+        """手动更新信号后异步落库（否则重启恢复旧台账）"""
+        saved = []
+        monkeypatch.setattr(strategy, "_save_signals_bg", lambda: saved.append(1))
+        strategy.signal = Signal(signal_id="s1", entry_volume=1)
+
+        strategy.update_signal({"signal_id": "s1", "entry_price": 3500.0})
+
+        assert saved
+
+    def test_add_signal_persists(self, strategy: BaseStrategy, monkeypatch):
+        """手动添加信号后异步落库"""
+        saved = []
+        monkeypatch.setattr(strategy, "_save_signals_bg", lambda: saved.append(1))
+
+        strategy.add_signal({"side": 1, "entry_volume": 1})
+
+        assert saved
+
+    def test_clear_signal_deletes_db(self, strategy: BaseStrategy, monkeypatch):
+        """清除信号同步删除DB记录（upsert删不掉消失的行，否则重启复活）"""
+        deleted = []
+        monkeypatch.setattr(strategy, "_delete_signals_bg", lambda: deleted.append(1))
+        strategy.signal = Signal(signal_id="s1", entry_volume=1)
+
+        strategy.clear_signal()
+
+        assert strategy.signals == []
+        assert deleted
+
+    def test_clear_signal_empty_no_delete(self, strategy: BaseStrategy, monkeypatch):
+        """无信号时清除不触发删除"""
+        deleted = []
+        monkeypatch.setattr(strategy, "_delete_signals_bg", lambda: deleted.append(1))
+
+        strategy.clear_signal()
+
+        assert not deleted
+
 
 # ==================== TestBaseStrategyExecuteSignals ====================
 
