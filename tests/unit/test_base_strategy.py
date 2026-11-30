@@ -13,7 +13,7 @@ BaseStrategy 单元测试
 """
 
 import asyncio
-from datetime import datetime
+from datetime import datetime, time
 from unittest.mock import AsyncMock, MagicMock, Mock
 
 import pytest
@@ -195,7 +195,6 @@ class TestSignal:
 
         now_time = Time(10, 30, 0)
         signal = Signal(
-            side=1,
             entry_price=3500.0,
             entry_time=now_time,
             entry_volume=5,
@@ -213,11 +212,11 @@ class TestSignal:
 
     def test_signal_str_method(self):
         """测试 __str__() 方法格式正确"""
-        signal = Signal(side=1, entry_price=3500.0, exit_price=3550.0)
+        signal = Signal(entry_price=3500.0, exit_price=3550.0, entry_volume=1)
         signal_str = str(signal)
-        assert "side=1" in signal_str
-        assert "entry_price=3500.0" in signal_str
-        assert "exit_price=3550.0" in signal_str
+        assert "vol=1" in signal_str
+        assert "entry=3500.0" in signal_str
+        assert "exit=3550.0" in signal_str
 
 
 # ==================== TestBaseStrategyInitialization ====================
@@ -275,7 +274,7 @@ class TestBaseStrategyInit:
         # 设置一些初始值
         strategy._pending_cmds = [MagicMock()]
         strategy._hist_cmds = {"cmd1": MagicMock()}
-        strategy.signal = Signal(side=1)
+        strategy.signal = Signal(entry_volume=1)
 
         # 调用 init
         asyncio.run(strategy.init(datetime.now()))
@@ -394,27 +393,115 @@ class TestBaseStrategyUpdateSignal:
 
     def test_update_existing_signal(self, strategy: BaseStrategy):
         """测试现有信号更新"""
-        strategy.signal = Signal(side=1, entry_price=3500.0)
+        strategy.signal = Signal(entry_price=3500.0, entry_volume=1)
 
         strategy.update_signal({"side": -1, "entry_price": 3400.0})
 
         assert strategy.signal.side == -1
         assert strategy.signal.entry_price == 3400.0
 
-    def test_datetime_string_conversion(self, strategy: BaseStrategy):
-        """测试 datetime 字符串转换为 datetime 对象"""
-        dt_str = "2026-01-15T10:30:00"
-        strategy.update_signal({"entry_time": dt_str})
+    def test_update_signal_by_signal_id(self, strategy: BaseStrategy):
+        """测试按 signal_id 定位更新指定信号"""
+        strategy.signal = Signal(signal_id="s1", entry_price=3500.0, entry_volume=1)
+        strategy.signal = Signal(signal_id="s2", entry_price=3600.0, entry_volume=1)
 
-        assert isinstance(strategy.signal.entry_time, datetime)
-        assert strategy.signal.entry_time.isoformat() == dt_str
+        strategy.update_signal({"signal_id": "s1", "entry_price": 3400.0})
 
-    def test_invalid_datetime_string_handled(self, strategy: BaseStrategy):
-        """测试无效 datetime 字符串的处理"""
-        strategy.update_signal({"entry_time": "invalid_datetime"})
+        assert strategy.signals[0].entry_price == 3400.0
+        assert strategy.signals[1].entry_price == 3600.0
 
-        # 无效字符串会保留原值（字符串），因为转换失败时 pass 不做任何操作
-        assert strategy.signal.entry_time == "invalid_datetime"
+    def test_update_signal_by_unknown_id_ignored(self, strategy: BaseStrategy):
+        """测试 signal_id 未命中时不更新任何信号"""
+        strategy.signal = Signal(signal_id="s1", entry_price=3500.0, entry_volume=1)
+
+        strategy.update_signal({"signal_id": "nope", "entry_price": 3400.0})
+
+        assert strategy.signals[0].entry_price == 3500.0
+
+    def test_add_signal(self, strategy: BaseStrategy):
+        """测试添加新信号：自动生成 signal_id、合约与建仓日期"""
+        strategy.add_signal({"side": 1, "entry_price": 3500.0, "entry_volume": 2})
+        strategy.add_signal({"side": -1, "entry_price": 3600.0, "entry_volume": 1})
+
+        assert len(strategy.signals) == 2
+        first, second = strategy.signals
+        assert first.signal_id and first.signal_id != second.signal_id
+        assert first.symbol == strategy.symbol
+        assert first.entry_date == strategy._today_str()
+        assert first.side == 1
+        assert first.entry_volume == 2
+        assert second.side == -1
+        assert second.entry_volume == -1
+
+    def test_signal_status_derivation(self, strategy: BaseStrategy):
+        """执行状态派生：入场中/持仓中/退出中/已结束（含无建仓成交的作废信号）"""
+        sig = Signal(entry_volume=1)
+        assert sig.status == "入场中"
+
+        sig.entry_filled_volume = 1
+        assert sig.status == "持仓中"
+
+        sig.exit_date = "2026-11-30"
+        assert sig.status == "退出中"
+
+        sig.exit_filled_volume = 1
+        assert sig.status == "已结束"
+
+        # 无建仓成交即触发退出（作废信号）直接已结束
+        voided = Signal(entry_volume=1, exit_date="2026-11-30")
+        assert voided.status == "已结束"
+
+    def test_exit_filled_requires_exit_date(self, strategy: BaseStrategy):
+        """退出成交手数以退出日期为前提，缺日期拒绝更新"""
+        strategy.signal = Signal(signal_id="s1", entry_volume=1, entry_filled_volume=1)
+
+        with pytest.raises(ValueError, match="退出日期"):
+            strategy.update_signal({"signal_id": "s1", "exit_filled_volume": 1})
+        assert strategy.signals[0].exit_filled_volume == 0
+
+        # 有日期则允许；清除退出（手数归零+清日期）也允许
+        strategy.update_signal(
+            {"signal_id": "s1", "exit_date": "2026-11-30", "exit_filled_volume": 1}
+        )
+        assert strategy.signals[0].status == "已结束"
+        strategy.update_signal({"signal_id": "s1", "exit_date": "", "exit_filled_volume": 0})
+        assert strategy.signals[0].status == "持仓中"
+
+    def test_add_signal_validation_rollback(self, strategy: BaseStrategy):
+        """添加信号校验失败时回滚，不留孤儿信号"""
+        with pytest.raises(ValueError):
+            strategy.add_signal({"side": 1, "entry_volume": 1, "exit_filled_volume": 1})
+        assert strategy.signals == []
+
+    def test_filled_volume_chain_validation(self, strategy: BaseStrategy):
+        """手数链校验：退出成交 ≤ 建仓成交 ≤ |入场手数|"""
+        strategy.signal = Signal(signal_id="s1", entry_volume=2, entry_filled_volume=1)
+
+        with pytest.raises(ValueError, match="不能大于建仓成交手数"):
+            strategy.update_signal(
+                {"signal_id": "s1", "exit_date": "2026-11-30", "exit_filled_volume": 2}
+            )
+        with pytest.raises(ValueError, match="不能大于入场手数"):
+            strategy.update_signal({"signal_id": "s1", "entry_filled_volume": 3})
+
+        # 边界：退出=建仓成交（部分建仓全部退出）允许
+        strategy.update_signal(
+            {"signal_id": "s1", "exit_date": "2026-11-30", "exit_filled_volume": 1}
+        )
+        assert strategy.signals[0].exit_filled_volume == 1
+
+    def test_time_string_conversion(self, strategy: BaseStrategy):
+        """测试时刻字符串转换为 time 对象，空串归一为 None"""
+        strategy.update_signal({"entry_time": "10:30:00"})
+        assert strategy.signal.entry_time == time(10, 30)
+
+        strategy.update_signal({"entry_time": ""})
+        assert strategy.signal.entry_time is None
+
+    def test_invalid_time_string_raises(self, strategy: BaseStrategy):
+        """测试无效时刻字符串抛出 ValueError（透传给前端提示）"""
+        with pytest.raises(ValueError):
+            strategy.update_signal({"entry_time": "invalid_datetime"})
 
 
 # ==================== TestBaseStrategyExecuteSignal ====================
@@ -440,7 +527,7 @@ class TestBaseStrategyExecuteSignal:
         strategy._positions["SHFE.rb2505"] = PositionData(
             symbol="SHFE.rb2505", exchange=Exchange.SHFE, pos_long_td=5
         )
-        strategy.signal = Signal(side=1, exit_time=datetime.now().time())
+        strategy.signal = Signal(entry_volume=1, exit_time=datetime.now().time())
 
         await strategy.execute_signal()
 
@@ -454,7 +541,7 @@ class TestBaseStrategyExecuteSignal:
     async def test_execute_signal_with_entry_signal(self, strategy: BaseStrategy):
         """测试开仓信号：发送开仓指令"""
         await strategy.init(datetime.now())
-        strategy.signal = Signal(side=1, entry_time=datetime.now().time())
+        strategy.signal = Signal(entry_volume=1, entry_time=datetime.now().time())
 
         await strategy.execute_signal()
 
@@ -478,7 +565,7 @@ class TestBaseStrategyExecuteSignal:
             volume=5,
         )
         strategy._pending_cmds = [pending_cmd]
-        strategy.signal = Signal(side=1, exit_time=datetime.now().time())
+        strategy.signal = Signal(entry_volume=1, exit_time=datetime.now().time())
 
         await strategy.execute_signal()
 
@@ -492,7 +579,7 @@ class TestBaseStrategyExecuteSignal:
         strategy._positions["SHFE.rb2505"] = PositionData(
             symbol="SHFE.rb2505", exchange=Exchange.SHFE, pos_long_td=5
         )
-        strategy.signal = Signal(side=1, entry_time=datetime.now().time())
+        strategy.signal = Signal(entry_volume=1, entry_time=datetime.now().time())
 
         await strategy.execute_signal()
 
@@ -949,7 +1036,7 @@ class TestBaseStrategyGetSignal:
 
     def test_get_signal_returns_signal_dict(self, strategy: BaseStrategy):
         """测试返回信号字典"""
-        strategy.signal = Signal(side=1, entry_price=3500.0, entry_volume=5)
+        strategy.signal = Signal(entry_price=3500.0, entry_volume=5)
         result = strategy.get_signal()
 
         assert result is not None
@@ -957,6 +1044,27 @@ class TestBaseStrategyGetSignal:
         assert result["side"] == 1
         assert result["entry_price"] == 3500.0
         assert result["entry_volume"] == 5
+
+    def test_get_today_signals_sorted_by_entry_time_desc(self, strategy: BaseStrategy):
+        """测试今日信号按入场时间倒序（无时刻视为最早），且排除昨日已结束信号"""
+        strategy.trading_day = datetime(2026, 11, 30)
+        strategy.signals = [
+            Signal(entry_date="2026-11-30", entry_time=time(9, 35), entry_volume=1),
+            Signal(entry_date="2026-11-30", entry_volume=1),
+            Signal(entry_date="2026-11-30", entry_time=time(13, 35), entry_volume=1),
+            # 昨日退出且已结束 → 不属于今日有效信号
+            Signal(
+                entry_date="2026-11-29",
+                entry_volume=1,
+                entry_filled_volume=1,
+                exit_date="2026-11-29",
+                exit_filled_volume=1,
+            ),
+        ]
+        result = strategy.get_today_signals()
+
+        assert len(result) == 3
+        assert [s["entry_time"] for s in result] == [time(13, 35), time(9, 35), None]
 
 
 # ==================== TestCloseStalePositions ====================

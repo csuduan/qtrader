@@ -7,6 +7,7 @@ ASYM 股指择时策略单元测试
 """
 
 import asyncio
+import json
 import math
 from datetime import datetime, timedelta
 from unittest.mock import AsyncMock, MagicMock
@@ -14,6 +15,7 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 
 from qtrader.models.object import BarData, Direction, Exchange, Offset
+from qtrader.models.po import SignalPo
 from qtrader.trader.order_cmd import OrderCmd, OrderCmdStatus
 from qtrader.trader.strategy.strategy_asym import (
     MORNING_BARS,
@@ -23,6 +25,7 @@ from qtrader.trader.strategy.strategy_asym import (
 
 DAY1 = datetime(2026, 11, 23)  # 周一
 DAY2 = datetime(2026, 11, 24)  # 周二
+DAY3 = datetime(2026, 11, 25)  # 周三
 FRIDAY = datetime(2026, 11, 20)  # 周五
 MONDAY = datetime(2026, 11, 23)  # 周一
 
@@ -54,14 +57,14 @@ def strategy(monkeypatch: pytest.MonkeyPatch) -> AsymStrategy:
     async def _noop(self: AsymStrategy) -> None:
         pass
 
-    monkeypatch.setattr(AsymStrategy, "_load_batches", _noop)
-    monkeypatch.setattr(AsymStrategy, "_save_batches", _noop)
+    monkeypatch.setattr(AsymStrategy, "_load_signals", _noop)
+    monkeypatch.setattr(AsymStrategy, "_save_signals", _noop)
 
     config = MagicMock()
     config.symbol = "IC2612"
     config.volume = 1
     config.bar = "M1"
-    config.params = {"symbol": "IC2612", "volume": 1}
+    config.params = {"symbol": "IC2612", "volume": 1, "lock_position": True}
     s = AsymStrategy("asym_ic", config)
 
     engine = MagicMock()
@@ -181,8 +184,8 @@ class TestAsymSignal:
         async def _noop(self: AsymStrategy) -> None:
             pass
 
-        monkeypatch.setattr(AsymStrategy, "_load_batches", _noop)
-        monkeypatch.setattr(AsymStrategy, "_save_batches", _noop)
+        monkeypatch.setattr(AsymStrategy, "_load_signals", _noop)
+        monkeypatch.setattr(AsymStrategy, "_save_signals", _noop)
         config = MagicMock()
         config.symbol = "IC2612"
         config.volume = 1
@@ -253,23 +256,25 @@ class TestAcceptanceScenarios:
         fill(strategy, cmds[0], 6010.0)
         assert pos_net(strategy, "IC2612") == 2
 
-        # 14:55旧批到期退出，剩次日批次
+        # 14:55旧批到期：当日已有开仓，锁仓退出（开空代替平多），剩次日批次净多1手
         feed_exit_bar(strategy, DAY2)
         cmds = sent_cmds(strategy)
         assert len(cmds) == 2
         assert (cmds[1].direction, cmds[1].offset, cmds[1].volume) == (
             Direction.SELL,
-            Offset.CLOSE,
+            Offset.OPEN,
             1,
         )
         fill(strategy, cmds[1], 6020.0)
         assert pos_net(strategy, "IC2612") == 1
+        p = strategy.get_position("IC2612")
+        assert (p.pos_long, p.pos_short) == (2, 1)  # 锁对子 + 次日批次
 
-        batches = strategy.get_batches()
-        assert len(batches) == 2
-        assert batches[0]["status"] == "CLOSED"
-        assert batches[0]["exit_date"] == "2026-11-24"
-        assert batches[1]["status"] == "OPEN"
+        signals = strategy.get_signals()
+        assert len(signals) == 2
+        assert signals[0]["exit_date"] == "2026-11-24"
+        assert signals[0]["exit_filled_volume"] == 1  # 旧批退出已成交
+        assert signals[1]["exit_date"] == ""  # 新批未到期
 
     def test_scenario2_reverse_offset_same_contract(self, strategy: AsymStrategy):
         """场景2 同合约反向抵消：13:35后净仓为0，14:55平旧批后净-0.5（1手空）"""
@@ -290,13 +295,14 @@ class TestAcceptanceScenarios:
 
         feed_exit_bar(strategy, DAY2)
         cmds = sent_cmds(strategy)
+        # 当日已有开仓，旧多批锁仓退出（再开空1手）
         assert (cmds[1].direction, cmds[1].offset, cmds[1].symbol) == (
             Direction.SELL,
-            Offset.CLOSE,
+            Offset.OPEN,
             "IC2612",
         )
         fill(strategy, cmds[1], 5990.0)
-        # 旧多批退出后只剩新空批
+        # 旧多批退出后只剩新空批（净-1，毛持仓多1空2）
         assert pos_net(strategy, "IC2612") == -1
 
     def test_scenario3_no_signal_old_batch_expires(self, strategy: AsymStrategy):
@@ -315,8 +321,9 @@ class TestAcceptanceScenarios:
         feed_exit_bar(strategy, DAY2)
         cmds = sent_cmds(strategy)
         assert len(cmds) == 1
-        assert (cmds[0].direction, cmds[0].offset) == (Direction.SELL, Offset.CLOSE)
-        assert strategy.get_batches()[0]["status"] == "CLOSED"
+        # 恒锁退出：反向开仓代替平仓（开仓永不收平今费）
+        assert (cmds[0].direction, cmds[0].offset) == (Direction.SELL, Offset.OPEN)
+        assert strategy.get_signals()[0]["exit_date"] == "2026-11-24"
 
     def test_scenario4_weekend_postpone(self, strategy: AsymStrategy):
         """场景4 周末顺延：周五建仓，周一（下一交易日）14:55到期"""
@@ -329,14 +336,14 @@ class TestAcceptanceScenarios:
         feed_exit_bar(strategy, FRIDAY)
         assert len(sent_cmds(strategy)) == 1  # 仍只有建仓指令
 
-        # 下一交易日（周一）到期退出
+        # 下一交易日（周一）到期退出（恒锁：反向开仓）
         start_day(strategy, MONDAY)
         clear_cmds(strategy)
         feed_flat_morning(strategy, MONDAY)
         feed_exit_bar(strategy, MONDAY)
         cmds = sent_cmds(strategy)
-        assert len(cmds) == 1 and cmds[0].offset == Offset.CLOSE
-        batch = strategy.get_batches()[0]
+        assert len(cmds) == 1 and cmds[0].offset == Offset.OPEN
+        batch = strategy.get_signals()[0]
         assert batch["exit_date"] == "2026-11-23"
 
     def test_scenario5_rollover_cross_contract(self, strategy: AsymStrategy):
@@ -369,20 +376,21 @@ class TestAcceptanceScenarios:
 
         feed_exit_bar(strategy, DAY2, symbol="IC2612")
         cmds = sent_cmds(strategy)
+        # 旧批在原合约恒锁退出：开空锁仓，净仓归零
         assert (cmds[1].symbol, cmds[1].direction, cmds[1].offset) == (
             "IC2611",
             Direction.SELL,
-            Offset.CLOSE,
+            Offset.OPEN,
         )
         fill(strategy, cmds[1], 5910.0)
-        # 14:55平掉IC2611后只剩IC2612空头
+        # 锁仓退出后IC2611净仓为0（多1空1锁对子），只剩IC2612空头净仓
         assert pos_net(strategy, "IC2611") == 0
         assert pos_net(strategy, "IC2612") == -1
 
-        batches = strategy.get_batches()
-        assert batches[0]["symbol"] == "IC2611" and batches[0]["status"] == "CLOSED"
-        assert batches[0]["exit_price"] == 5900.0  # 旧合约退出价取最新行情
-        assert batches[1]["symbol"] == "IC2612" and batches[1]["status"] == "OPEN"
+        signals = strategy.get_signals()
+        assert signals[0]["symbol"] == "IC2611" and signals[0]["exit_date"] == "2026-11-24"
+        assert signals[0]["exit_price"] == 5900.0  # 旧合约退出价取最新行情
+        assert signals[1]["symbol"] == "IC2612" and signals[1]["exit_date"] == ""
 
     def test_scenario6_missing_old_contract_quote(self, strategy: AsymStrategy):
         """场景6 缺失旧合约退出行情：报错并记录日期与合约，平仓指令仍发出"""
@@ -414,7 +422,7 @@ class TestAcceptanceScenarios:
         # 平仓指令仍发出，退出价缺失记0待人工核对
         cmds = sent_cmds(strategy)
         assert len(cmds) == 1 and cmds[0].symbol == "IC2611"
-        assert strategy.get_batches()[0]["exit_price"] == 0.0
+        assert strategy.get_signals()[0]["exit_price"] == 0.0
 
 
 @pytest.mark.unit
@@ -428,7 +436,7 @@ class TestReplayAndIdempotency:
         feed_long_morning(strategy, DAY1)
         feed_entry_bar(strategy, DAY1)
         assert sent_cmds(strategy) == []
-        assert strategy.get_batches() == []
+        assert strategy.get_signals() == []
         assert strategy._today_signal == 1  # 信号状态已重建
 
     def test_late_entry_after_replay(self, strategy: AsymStrategy):
@@ -450,7 +458,83 @@ class TestReplayAndIdempotency:
         feed_entry_bar(strategy, DAY1)
         feed_entry_bar(strategy, DAY1)
         assert len(sent_cmds(strategy)) == 1
-        assert len(strategy.get_batches()) == 1
+        assert len(strategy.get_signals()) == 1
+
+
+@pytest.mark.unit
+class TestSignalCmdRetry:
+    """信号与cmd一对多：执行失败后再触发新cmd"""
+
+    def test_entry_retry_after_unfilled_cmd(self, strategy: AsymStrategy):
+        """建仓cmd零成交完结后，后续bar自动重发剩余手数（同一signal_id）"""
+        start_day(strategy, DAY1)
+        feed_long_morning(strategy, DAY1)
+        feed_entry_bar(strategy, DAY1)
+        cmds = sent_cmds(strategy)
+        assert len(cmds) == 1
+
+        # cmd超时完结但零成交（如盘中小节被拒/未成交）
+        cmds[0].status = OrderCmdStatus.FINISHED
+        strategy._on_cmd_change(cmds[0])
+
+        # 下一根bar重发剩余手数，关联同一信号
+        feed(strategy, DAY1.replace(hour=13, minute=35), 6001.0)
+        cmds = sent_cmds(strategy)
+        assert len(cmds) == 2
+        assert (cmds[1].offset, cmds[1].volume) == (Offset.OPEN, 1)
+        assert cmds[1].signal_id == cmds[0].signal_id != ""
+
+        # 重发的cmd成交后不再重发
+        fill(strategy, cmds[1], 6001.0)
+        feed(strategy, DAY1.replace(hour=13, minute=36), 6002.0)
+        assert len(sent_cmds(strategy)) == 2
+        sig = strategy.get_signals()[0]
+        assert sig["entry_filled_volume"] == 1
+        assert sig["entry_fill_price"] == 6001.0
+
+    def test_exit_retry_until_filled(self, strategy: AsymStrategy):
+        """退出cmd未成交时后续bar重发，成交确认后停止"""
+        start_day(strategy, DAY1)
+        feed_long_morning(strategy, DAY1)
+        feed_entry_bar(strategy, DAY1)
+        fill(strategy, sent_cmds(strategy)[0], 6000.0)
+
+        start_day(strategy, DAY2)
+        clear_cmds(strategy)
+        feed_flat_morning(strategy, DAY2)
+        feed_exit_bar(strategy, DAY2)
+        cmds = sent_cmds(strategy)
+        assert len(cmds) == 1 and cmds[0].offset == Offset.OPEN
+
+        # 退出cmd零成交完结 → 下一根bar重发
+        cmds[0].status = OrderCmdStatus.FINISHED
+        strategy._on_cmd_change(cmds[0])
+        feed(strategy, DAY2.replace(hour=14, minute=55), 6010.0)
+        cmds = sent_cmds(strategy)
+        assert len(cmds) == 2 and cmds[1].offset == Offset.OPEN
+        assert cmds[1].signal_id == cmds[0].signal_id
+
+        # 成交后退出确认，不再重发退出指令
+        fill(strategy, cmds[1], 6010.0)
+        sig = strategy.get_signals()[0]
+        assert sig["exit_filled_volume"] == 1
+        assert sig["exit_fill_price"] == 6010.0
+
+        # 无信号日：退出锁仓成交后，残留锁对子（多1空1）由清理指令平掉
+        feed(strategy, DAY2.replace(hour=14, minute=56), 6011.0)
+        cmds = sent_cmds(strategy)
+        assert len(cmds) == 4
+        assert (cmds[2].offset, cmds[2].direction) == (Offset.CLOSE, Direction.SELL)
+        assert (cmds[3].offset, cmds[3].direction) == (Offset.CLOSE, Direction.BUY)
+
+    def test_entry_no_retry_while_cmd_pending(self, strategy: AsymStrategy):
+        """建仓cmd进行中（未完结）时后续bar不重复发单"""
+        start_day(strategy, DAY1)
+        feed_long_morning(strategy, DAY1)
+        feed_entry_bar(strategy, DAY1)
+        feed(strategy, DAY1.replace(hour=13, minute=35), 6001.0)
+        feed(strategy, DAY1.replace(hour=13, minute=36), 6002.0)
+        assert len(sent_cmds(strategy)) == 1
 
 
 @pytest.mark.unit
@@ -498,11 +582,17 @@ class TestAsymIndicatorCollect:
         assert events[0]["price"] == 6000.0
         assert "做多" in events[0]["reason"]
 
+        # 框架signal字段同步（详情页展示）
+        signal = strategy.get_signal()
+        assert signal is not None
+        assert (signal["side"], signal["entry_price"], signal["entry_volume"]) == (1, 6000.0, 1)
+
     def test_exit_event_next_day(self, strategy: AsymStrategy):
         """次日到期退出事件含批次建仓日"""
         start_day(strategy, DAY1)
         feed_long_morning(strategy, DAY1)
         feed_entry_bar(strategy, DAY1)
+        fill(strategy, sent_cmds(strategy)[0], 6000.0)  # 建仓成交后才有可退出的持仓
 
         start_day(strategy, DAY2)  # init重置采集器，退出事件记入次日图表
         feed_flat_morning(strategy, DAY2)
@@ -527,3 +617,154 @@ class TestAsymIndicatorCollect:
         assert summary["decided"] is True
         assert summary["signal"] == 0
         assert "数据不足" in summary["reason"]
+
+
+@pytest.mark.unit
+class TestLockTrading:
+    """锁仓交易：恒锁退出（开仓永不收平今费）、入场激活、无信号日清理"""
+
+    def _two_lock_days(self, strategy: AsymStrategy) -> None:
+        """DAY1/DAY2连续做多：DAY2退出锁仓，形成 多2空1（锁对子+DAY2批次）"""
+        start_day(strategy, DAY1)
+        feed_long_morning(strategy, DAY1)
+        feed_entry_bar(strategy, DAY1)
+        fill(strategy, sent_cmds(strategy)[0], 6000.0)
+
+        start_day(strategy, DAY2)
+        clear_cmds(strategy)
+        feed_long_morning(strategy, DAY2)
+        feed_entry_bar(strategy, DAY2)
+        fill(strategy, sent_cmds(strategy)[0], 6010.0)
+        feed_exit_bar(strategy, DAY2)
+        lock_cmd = sent_cmds(strategy)[1]
+        assert (lock_cmd.offset, lock_cmd.direction) == (
+            Offset.OPEN,
+            Direction.SELL,
+        )
+        fill(strategy, lock_cmd, 6020.0)
+        p = strategy.get_position("IC2612")
+        assert p is not None and (p.pos_long, p.pos_short) == (2, 1)
+
+    def test_entry_activates_pair_leg(self, strategy: AsymStrategy):
+        """释放日：入场平空腿激活代替开多；到期批次恒锁退出，持仓恒定 多2空1"""
+        self._two_lock_days(strategy)
+
+        start_day(strategy, DAY3)
+        clear_cmds(strategy)
+        feed_long_morning(strategy, DAY3)
+        feed_entry_bar(strategy, DAY3)
+        cmds = sent_cmds(strategy)
+        assert len(cmds) == 1
+        assert (cmds[0].offset, cmds[0].direction) == (
+            Offset.CLOSE,
+            Direction.BUY,
+        )
+        fill(strategy, cmds[0], 6030.0)
+        # 激活成交计入建仓腿；净仓 = DAY2批次多1 + 今日批次多1
+        assert strategy.signals[-1].entry_filled_volume == 1
+        assert pos_net(strategy, "IC2612") == 2
+
+        # 14:55：到期批次恒锁退出（反向开仓，永不收平今费），回到 多2空1 稳态
+        feed_exit_bar(strategy, DAY3)
+        cmds = sent_cmds(strategy)
+        assert (cmds[1].offset, cmds[1].direction) == (Offset.OPEN, Direction.SELL)
+        fill(strategy, cmds[1], 6040.0)
+        p = strategy.get_position("IC2612")
+        assert p is not None and (p.pos_long, p.pos_short) == (2, 1)
+
+    def test_no_signal_day_cleans_residual_pair(self, strategy: AsymStrategy):
+        """无信号日：到期批次锁仓退出后，残留锁对子双腿清理归零"""
+        self._two_lock_days(strategy)
+
+        start_day(strategy, DAY3)
+        clear_cmds(strategy)
+        feed_flat_morning(strategy, DAY3)
+        feed_exit_bar(strategy, DAY3)
+        cmds = sent_cmds(strategy)
+        # 先锁仓退到期批次（开空1）；清理与进行中指令互斥，本bar不发
+        assert len(cmds) == 1
+        assert (cmds[0].offset, cmds[0].direction) == (Offset.OPEN, Direction.SELL)
+        fill(strategy, cmds[0], 6030.0)
+
+        # 下一根bar清理残留锁对子：持仓 多2空2 全部平掉
+        feed(strategy, DAY3.replace(hour=14, minute=55), 6031.0)
+        cmds = sent_cmds(strategy)
+        assert len(cmds) == 3
+        assert (cmds[1].offset, cmds[1].direction, cmds[1].volume) == (
+            Offset.CLOSE,
+            Direction.SELL,
+            2,
+        )
+        assert (cmds[2].offset, cmds[2].direction, cmds[2].volume) == (
+            Offset.CLOSE,
+            Direction.BUY,
+            2,
+        )
+        fill(strategy, cmds[1], 6031.0)
+        fill(strategy, cmds[2], 6031.0)
+        p = strategy.get_position("IC2612")
+        assert p is not None and (p.pos_long, p.pos_short) == (0, 0)
+
+        # 对子清空后不再发单
+        feed(strategy, DAY3.replace(hour=14, minute=56), 6032.0)
+        assert len(sent_cmds(strategy)) == 3
+
+    def test_lock_disabled_keeps_direct_close(self, strategy: AsymStrategy):
+        """lock_position=False：保持直接平仓旧行为"""
+        strategy.config.params["lock_position"] = False
+        start_day(strategy, DAY1)
+        feed_long_morning(strategy, DAY1)
+        feed_entry_bar(strategy, DAY1)
+        fill(strategy, sent_cmds(strategy)[0], 6000.0)
+
+        start_day(strategy, DAY2)
+        clear_cmds(strategy)
+        feed_long_morning(strategy, DAY2)
+        feed_entry_bar(strategy, DAY2)
+        fill(strategy, sent_cmds(strategy)[0], 6010.0)
+        feed_exit_bar(strategy, DAY2)
+        cmds = sent_cmds(strategy)
+        assert (cmds[1].offset, cmds[1].direction) == (Offset.CLOSE, Direction.SELL)
+
+    def test_parse_legacy_kv_payloads(self, strategy: AsymStrategy):
+        """旧版KV格式兼容（迁移用）：dict格式（含开平计数）与纯列表格式"""
+        start_day(strategy, DAY1)
+        feed_long_morning(strategy, DAY1)
+        feed_entry_bar(strategy, DAY1)
+        fill(strategy, sent_cmds(strategy)[0], 6000.0)
+
+        # 旧版dict格式（信号+当日开平计数一起存，开平计数已废弃仅忽略）
+        old_payload = json.dumps(
+            {
+                "signals": [
+                    s.model_dump(mode="json", exclude={"side", "status"}) for s in strategy.signals
+                ],
+                "opens_date": "2026-11-23",
+                "day_opens": {"IC2612": 1},
+            }
+        )
+        legacy = strategy._parse_payload(old_payload)
+        assert len(legacy) == 1
+        assert legacy[0].entry_filled_volume == 1
+
+        # 旧版纯信号列表格式
+        legacy_list = json.dumps(
+            [s.model_dump(mode="json", exclude={"side", "status"}) for s in legacy]
+        )
+        legacy = strategy._parse_payload(legacy_list)
+        assert len(legacy) == 1
+        assert legacy[0].entry_filled_volume == 1
+
+    def test_signal_po_mapping_round_trip(self, strategy: AsymStrategy):
+        """signals表映射：Signal → PO字段值 → Signal 往返一致"""
+        start_day(strategy, DAY1)
+        feed_long_morning(strategy, DAY1)
+        feed_entry_bar(strategy, DAY1)
+        fill(strategy, sent_cmds(strategy)[0], 6000.0)
+        sig = strategy.signals[0]
+
+        po = SignalPo(
+            account_id="DQ", strategy_id=strategy.strategy_id, **strategy._signal_values(sig)
+        )
+        restored = strategy._po_to_signal(po)
+        assert restored == sig

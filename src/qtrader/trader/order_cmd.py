@@ -190,6 +190,8 @@ class OrderCmd:
         order_timeout: int = 10,
         # 来源标识
         source: str = "",
+        # 关联信号ID（信号→指令一对多，回报按此路由更新信号状态）
+        signal_id: str = "",
         # 滑点
         slip: int = 0,
         on_change: (Callable[[Any], None]) | None = None,
@@ -204,6 +206,7 @@ class OrderCmd:
         self.order_timeout = order_timeout  # 单次报单超时
         self.cmd_timeout = total_timeout  # 总超时时间
         self.source = source  # 来源标识，格式："策略-{strategy_id}" 或 "换仓-{strategy_id}"
+        self.signal_id = signal_id  # 关联信号ID
         self.on_change = on_change  # 状态变化回调
         self.volume = volume  # 目标手数
         self.slip = slip  # 滑点

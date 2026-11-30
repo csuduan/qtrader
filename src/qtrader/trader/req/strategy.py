@@ -166,6 +166,7 @@ class StrategyReqHandler(BaseReqHandler):
                 base_params=base_params,
                 ext_params=ext_params,
                 signal=strategy.get_signal(),
+                signals=strategy.get_today_signals(),
                 pos_long=sum(pos.pos_long for pos in positions),
                 pos_short=sum(pos.pos_short for pos in positions),
                 positions=positions,
@@ -250,6 +251,10 @@ class StrategyReqHandler(BaseReqHandler):
 
         try:
             signal = data.get("signal", {})
+            if signal.pop("add", False):
+                strategy.add_signal(signal)
+                logger.info(f"策略 [{strategy_id}] 信号已添加: {signal}")
+                return {"success": True, "message": "信号添加成功"}
             strategy.update_signal(signal)
             logger.info(f"策略 [{strategy_id}] 信号已更新: {signal}")
             return {"success": True, "message": "信号更新成功"}

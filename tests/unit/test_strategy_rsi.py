@@ -198,23 +198,23 @@ class TestExitConditions:
     """止盈止损"""
 
     def test_long_take_profit(self, strategy):
-        signal = Signal(side=1, entry_price=100.0)
+        signal = Signal(entry_price=100.0, entry_volume=1)
         assert strategy._check_exit_conditions(106.0, signal) == "TP"
 
     def test_long_stop_loss(self, strategy):
-        signal = Signal(side=1, entry_price=100.0)
+        signal = Signal(entry_price=100.0, entry_volume=1)
         assert strategy._check_exit_conditions(94.0, signal) == "SL"
 
     def test_long_hold(self, strategy):
-        signal = Signal(side=1, entry_price=100.0)
+        signal = Signal(entry_price=100.0, entry_volume=1)
         assert strategy._check_exit_conditions(101.0, signal) is None
 
     def test_short_take_profit(self, strategy):
-        signal = Signal(side=-1, entry_price=100.0)
+        signal = Signal(entry_price=100.0, entry_volume=-1)
         assert strategy._check_exit_conditions(94.0, signal) == "TP"
 
     def test_short_stop_loss(self, strategy):
-        signal = Signal(side=-1, entry_price=100.0)
+        signal = Signal(entry_price=100.0, entry_volume=-1)
         assert strategy._check_exit_conditions(106.0, signal) == "SL"
 
 

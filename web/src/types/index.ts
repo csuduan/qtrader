@@ -445,6 +445,8 @@ export interface StrategyRes {
   base_params?: ParamDefinition[]
   ext_params?: ParamDefinition[]
   signal?: StrategySignalData
+  /** 今日有效信号列表（未结束 + 今日退出，详情页展示） */
+  signals?: StrategySignalData[]
   // 持仓信息（区分多头和空头）
   pos_long: number  // 多头持仓量
   pos_short: number  // 空头持仓量
@@ -582,13 +584,24 @@ export interface StrategyParams {
 
 /** 策略信号数据 */
 export interface StrategySignalData {
-  side: number // 1多头, -1空头, 0无信号
+  signal_id?: string
+  symbol?: string
+  side: number // 1多头, -1空头, 0无信号（由entry_volume符号派生）
+  entry_date?: string
   entry_price: number
   entry_time: string | null
-  entry_volume: number
+  entry_volume: number // 带符号手数：正多负空
+  entry_reason?: string
+  entry_fill_price?: number
+  entry_filled_volume?: number
+  /** 执行状态（后端派生）：入场中/持仓中/退出中/已结束 */
+  status?: string
+  exit_date?: string
   exit_price: number
   exit_time: string | null
   exit_reason: string
+  exit_fill_price?: number
+  exit_filled_volume?: number
   entry_order_id: string | null
   exit_order_id: string | null
   pos_volume: number

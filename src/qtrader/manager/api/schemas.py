@@ -241,8 +241,10 @@ class StrategyRes(BaseModel):
     config: dict[str, Any] | None = None
     base_params: list[Any] = []  # 基础参数定义
     ext_params: list[Any] = []  # 扩展参数定义
-    # 信号信息（从策略的get_signal()获取）
+    # 信号信息（从策略的get_signal()获取，今日最新一条）
     signal: dict[str, Any] | None = None
+    # 今日有效信号列表（未结束 + 今日退出，详情页展示）
+    signals: list[dict[str, Any]] = []
     pos_long: int = 0  # 总多头持仓量
     pos_short: int = 0  # 总空头持仓量
     # 多合约持仓详情（新增）

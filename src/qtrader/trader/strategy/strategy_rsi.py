@@ -214,6 +214,7 @@ class RsiStrategy(BaseStrategy):
         ):
             self.signal.exit_price = close_price
             self.signal.exit_time = bar_time
+            self.signal.exit_date = self._today_str()
             self.signal.exit_reason = "FORCE"
             self._record_signal_event("EXIT", self.signal.side, close_price, bar_time, "FORCE")
             logger.info(f"策略 [{self.strategy_id}] 信号结束: {self.signal}")
@@ -243,6 +244,7 @@ class RsiStrategy(BaseStrategy):
             if exit_reason:
                 self.signal.exit_price = short_bar.close_price
                 self.signal.exit_time = bar_time
+                self.signal.exit_date = self._today_str()
                 self.signal.exit_reason = exit_reason
                 self._record_signal_event(
                     "EXIT", self.signal.side, short_bar.close_price, bar_time, exit_reason
@@ -257,10 +259,12 @@ class RsiStrategy(BaseStrategy):
         side = self._try_hv_entry(bar)
         if side != 0:
             self.signal = Signal(
-                side=side,
+                signal_id=self._new_signal_id(self._today_str()),
+                symbol=self.symbol,
+                entry_date=self._today_str(),
                 entry_price=bar.close_price,
                 entry_time=bar_time,
-                entry_volume=self.volume,
+                entry_volume=side * self.volume,
             )
             self._record_signal_event("ENTRY", side, bar.close_price, bar_time)
             logger.info(f"策略 [{self.strategy_id}] 高波信号开始: {self.signal}")
@@ -278,6 +282,7 @@ class RsiStrategy(BaseStrategy):
             if exit_reason:
                 self.signal.exit_price = bar.close_price
                 self.signal.exit_time = bar_time
+                self.signal.exit_date = self._today_str()
                 self.signal.exit_reason = exit_reason
                 self._record_signal_event(
                     "EXIT", self.signal.side, bar.close_price, bar_time, exit_reason
@@ -305,15 +310,17 @@ class RsiStrategy(BaseStrategy):
             return
 
         # 记录信号（附满足的条件公式，供指标图展示信号原因）
+        entry_reason = self._rsi_entry_reason(side)
         self.signal = Signal(
-            side=side,
+            signal_id=self._new_signal_id(self._today_str()),
+            symbol=self.symbol,
+            entry_date=self._today_str(),
             entry_price=bar.close_price,
             entry_time=bar_time,
-            entry_volume=self.volume,
+            entry_volume=side * self.volume,
+            entry_reason=entry_reason,
         )
-        self._record_signal_event(
-            "ENTRY", side, bar.close_price, bar_time, self._rsi_entry_reason(side)
-        )
+        self._record_signal_event("ENTRY", side, bar.close_price, bar_time, entry_reason)
         logger.info(f"策略 [{self.strategy_id}] 信号开始: {self.signal}")
 
     def _rsi_entry_reason(self, side: int) -> str:

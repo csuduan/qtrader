@@ -125,134 +125,228 @@
       <template #header>
         <span>信号与持仓</span>
       </template>
-      <el-divider content-position="left">当前信号</el-divider>
-      <el-form :model="signalForm" label-width="140px" v-if="strategy">
-        <el-row :gutter="20">
-          <el-col :span="24">
-            <el-form-item label="信号方向">
-              <el-radio-group v-model="signalForm.side">
-                <el-radio :label="0">无信号</el-radio>
-                <el-radio :label="1">多头</el-radio>
-                <el-radio :label="-1">空头</el-radio>
-              </el-radio-group>
-            </el-form-item>
-          </el-col>
-        </el-row>
+      <el-alert
+        v-if="signalNetMismatch"
+        type="warning"
+        :closable="false"
+        style="margin-bottom: 12px;"
+        :title="`信号净头寸(${fmtNetVolume(signalNetTotal)})与持仓净头寸(${fmtNetVolume(posNetVolume)})不一致，请核对信号台账或持仓`"
+      />
+      <el-divider content-position="left">今日信号</el-divider>
+      <div class="table-wrapper">
+        <el-table
+          :data="strategy?.signals || []"
+          stripe
+          empty-text="今日暂无有效信号"
+          :size="isMobile ? 'small' : 'default'"
+          style="margin-bottom: 20px;"
+        >
+          <el-table-column label="方向" width="70">
+            <template #default="{ row }">
+              <el-tag :type="row.side > 0 ? 'danger' : 'primary'" size="small">
+                {{ row.side > 0 ? '多' : '空' }}
+              </el-tag>
+            </template>
+          </el-table-column>
+          <el-table-column prop="symbol" label="合约" width="90" />
+          <el-table-column label="建仓" min-width="150">
+            <template #default="{ row }">
+              {{ fmtSignalTime(row.entry_date, row.entry_time) }} @ {{ row.entry_price || '-' }} × {{ Math.abs(row.entry_volume || 0) }}
+            </template>
+          </el-table-column>
+          <el-table-column label="状态" width="90">
+            <template #default="{ row }">
+              <el-tag :type="getSignalStatus(row).type" size="small">{{ getSignalStatus(row).text }}</el-tag>
+            </template>
+          </el-table-column>
+          <el-table-column label="净头寸" width="80">
+            <template #default="{ row }">
+              <span :class="signalNetVolume(row) > 0 ? 'profit-positive' : signalNetVolume(row) < 0 ? 'profit-negative' : ''">
+                {{ fmtNetVolume(signalNetVolume(row)) }}
+              </span>
+            </template>
+          </el-table-column>
+          <el-table-column v-if="!isMobile" label="退出" min-width="150">
+            <template #default="{ row }">
+              <span v-if="row.exit_date">{{ fmtSignalTime(row.exit_date, row.exit_time) }} @ {{ row.exit_price || '-' }}</span>
+              <span v-else>-</span>
+            </template>
+          </el-table-column>
+          <el-table-column v-if="!isMobile" label="原因" min-width="140" show-overflow-tooltip>
+            <template #default="{ row }">
+              {{ [row.entry_reason, row.exit_reason].filter(Boolean).join(' / ') || '-' }}
+            </template>
+          </el-table-column>
+          <el-table-column label="操作" :width="isMobile ? 70 : 80">
+            <template #default="{ row }">
+              <el-button type="primary" :size="isMobile ? 'small' : 'default'" text @click="handleEditSignal(row)">编辑</el-button>
+            </template>
+          </el-table-column>
+        </el-table>
+      </div>
+      <!-- 添加信号按钮 -->
+      <el-button type="primary" style="margin-bottom: 20px;" @click="handleAddSignal">
+        <el-icon><Plus /></el-icon> 添加信号
+      </el-button>
+      <el-divider content-position="left">当前持仓</el-divider>
 
-        <!-- 入场信息 -->
-        <template v-if="signalForm.side !== 0">
-          <el-row :gutter="20">
-            <el-col :xs="24" :sm="12" :md="8">
-              <el-form-item label="入场时间">
-                <el-time-picker
-                  v-model="signalForm.entry_time"
-                  format="HH:mm:ss"
-                  value-format="HH:mm:ss"
-                  placeholder="选择时间"
-                  style="width: 100%"
-                />
-              </el-form-item>
-            </el-col>
-            <el-col :xs="24" :sm="12" :md="8">
-              <el-form-item label="入场价格">
-                <el-input-number v-model="signalForm.entry_price" :min="0" :step="0.1" :precision="2" style="width: 100%" />
-              </el-form-item>
-            </el-col>
-            <el-col :xs="24" :sm="12" :md="8">
-              <el-form-item label="入场手数">
-                <el-input-number v-model="signalForm.entry_volume" :min="1" :max="100" style="width: 100%" />
-              </el-form-item>
-            </el-col>
-          </el-row>
-
-          <!-- 退场信息 -->
-          <el-row :gutter="20">
-            <el-col :xs="24" :sm="12" :md="8">
-              <el-form-item label="退场时间">
-                <el-time-picker
-                  v-model="signalForm.exit_time"
-                  format="HH:mm:ss"
-                  value-format="HH:mm:ss"
-                  placeholder="选择时间"
-                  style="width: 100%"
-                />
-              </el-form-item>
-            </el-col>
-            <el-col :xs="24" :sm="12" :md="8">
-              <el-form-item label="退场价格">
-                <el-input-number v-model="signalForm.exit_price" :min="0" :step="0.1" :precision="2" style="width: 100%" />
-              </el-form-item>
-            </el-col>
-            <el-col :xs="24" :sm="12" :md="8">
-              <el-form-item label="退场原因">
-                <el-input v-model="signalForm.exit_reason" placeholder="退场原因" />
-              </el-form-item>
-            </el-col>
-          </el-row>
-        </template>
-        <el-form-item>
-          <el-space>
-            <el-button type="primary" @click="handleSaveSignal" :loading="saveSignalLoading">保存信号</el-button>
-          </el-space>
-        </el-form-item>
-
-        <el-divider content-position="left">当前持仓</el-divider>
-
-        <!-- 多合约持仓表格（只读） -->
-        <div class="table-wrapper">
-          <el-table
-            :data="editablePositions"
-            stripe
-            style="margin-bottom: 20px;"
-            v-loading="positionLoading"
-            :empty-text="positionLoading ? '加载中...' : '暂无持仓'"
-            :size="isMobile ? 'small' : 'default'"
-          >
-            <el-table-column prop="symbol" label="合约" width="80" />
-            <el-table-column label="多头持仓" :width="isMobile ? 70 : 160">
-              <template #default="{ row }">
-                <span>{{ row.pos_long }}<span v-if="!isMobile"> (今{{ row.pos_long_td }}/昨{{ row.pos_long_yd }})</span></span>
-              </template>
-            </el-table-column>
-            <el-table-column label="空头持仓" :width="isMobile ? 70 : 160">
-              <template #default="{ row }">
-                <span>{{ row.pos_short }}<span v-if="!isMobile"> (今{{ row.pos_short_td }}/昨{{ row.pos_short_yd }})</span></span>
-              </template>
-            </el-table-column>
-            <el-table-column v-if="!isMobile" label="多头均价" width="130">
-              <template #default="{ row }">
-                {{ row.hold_price_long?.toFixed(2) || '-' }}
-              </template>
-            </el-table-column>
-            <el-table-column v-if="!isMobile" label="空头均价" width="130">
-              <template #default="{ row }">
-                {{ row.hold_price_short?.toFixed(2) || '-' }}
-              </template>
-            </el-table-column>
-            <el-table-column label="平仓盈亏" width="90">
-              <template #default="{ row }">
-                <span :class="row.close_profit > 0 ? 'profit-positive' : row.close_profit < 0 ? 'profit-negative' : ''">
-                  {{ row.close_profit?.toFixed(2) || '0.00' }}
-                </span>
-              </template>
-            </el-table-column>
-            <el-table-column label="操作" :width="isMobile ? 100 : undefined">
-              <template #default="{ row, $index }">
-                <el-button type="primary" :size="isMobile ? 'small' : 'default'" text @click="handleEditPosition(row)">编辑</el-button>
-                <el-button type="danger" :size="isMobile ? 'small' : 'default'" text @click="handleDeletePosition(row, $index)">删除</el-button>
-              </template>
-            </el-table-column>
-          </el-table>
-        </div>
-        <!-- 添加持仓按钮 -->
-        <el-button type="primary" @click="handleAddPosition" :loading="savePositionLoading">
-          <el-icon><Plus /></el-icon> 添加持仓
-        </el-button>
-      </el-form>
+      <!-- 多合约持仓表格（只读） -->
+      <div class="table-wrapper">
+        <el-table
+          :data="editablePositions"
+          stripe
+          style="margin-bottom: 20px;"
+          v-loading="positionLoading"
+          :empty-text="positionLoading ? '加载中...' : '暂无持仓'"
+          :size="isMobile ? 'small' : 'default'"
+        >
+          <el-table-column prop="symbol" label="合约" width="80" />
+          <el-table-column label="多头持仓" :width="isMobile ? 70 : 160">
+            <template #default="{ row }">
+              <span>{{ row.pos_long }}<span v-if="!isMobile"> (今{{ row.pos_long_td }}/昨{{ row.pos_long_yd }})</span></span>
+            </template>
+          </el-table-column>
+          <el-table-column label="空头持仓" :width="isMobile ? 70 : 160">
+            <template #default="{ row }">
+              <span>{{ row.pos_short }}<span v-if="!isMobile"> (今{{ row.pos_short_td }}/昨{{ row.pos_short_yd }})</span></span>
+            </template>
+          </el-table-column>
+          <el-table-column v-if="!isMobile" label="多头均价" width="130">
+            <template #default="{ row }">
+              {{ row.hold_price_long?.toFixed(2) || '-' }}
+            </template>
+          </el-table-column>
+          <el-table-column v-if="!isMobile" label="空头均价" width="130">
+            <template #default="{ row }">
+              {{ row.hold_price_short?.toFixed(2) || '-' }}
+            </template>
+          </el-table-column>
+          <el-table-column label="平仓盈亏" width="90">
+            <template #default="{ row }">
+              <span :class="row.close_profit > 0 ? 'profit-positive' : row.close_profit < 0 ? 'profit-negative' : ''">
+                {{ row.close_profit?.toFixed(2) || '0.00' }}
+              </span>
+            </template>
+          </el-table-column>
+          <el-table-column label="操作" :width="isMobile ? 100 : undefined">
+            <template #default="{ row, $index }">
+              <el-button type="primary" :size="isMobile ? 'small' : 'default'" text @click="handleEditPosition(row)">编辑</el-button>
+              <el-button type="danger" :size="isMobile ? 'small' : 'default'" text @click="handleDeletePosition(row, $index)">删除</el-button>
+            </template>
+          </el-table-column>
+        </el-table>
+      </div>
+      <!-- 添加持仓按钮 -->
+      <el-button type="primary" @click="handleAddPosition" :loading="savePositionLoading">
+        <el-icon><Plus /></el-icon> 添加持仓
+      </el-button>
     </el-card>
 
     <!-- 指标走势（解释信号产生原因） -->
     <StrategyIndicatorChart :strategy-id="strategyId" class="section" />
+
+    <!-- 信号编辑对话框 -->
+    <el-dialog
+      v-model="signalDialogVisible"
+      :title="signalDialogIsAdd ? '添加信号' : '编辑信号'"
+      width="90%"
+      style="max-width: 600px"
+      :close-on-click-modal="false"
+    >
+      <el-form :model="signalForm" label-width="100px">
+        <el-form-item label="净头寸">
+          <span :class="signalDialogNet > 0 ? 'profit-positive' : signalDialogNet < 0 ? 'profit-negative' : ''">
+            {{ fmtNetVolume(signalDialogNet) }}
+          </span>
+        </el-form-item>
+        <el-form-item label="状态">
+          <el-space>
+            <el-tag :type="getSignalStatus(signalForm).type" size="small">
+              {{ getSignalStatus(signalForm).text }}
+            </el-tag>
+            <el-tooltip placement="right" :show-after="100">
+              <template #content>
+                <div>入场中：建仓未成交完，建仓指令执行/重试中</div>
+                <div>持仓中：建仓完成，等待退出触发</div>
+                <div>退出中：已触发退出，退出指令执行/重试中</div>
+                <div>已结束：退出完成（或无建仓成交作废），不再发单</div>
+              </template>
+              <el-icon><QuestionFilled /></el-icon>
+            </el-tooltip>
+          </el-space>
+        </el-form-item>
+        <el-form-item label="信号方向">
+          <el-radio-group v-model="signalForm.side">
+            <el-radio :label="1">多头</el-radio>
+            <el-radio :label="-1">空头</el-radio>
+          </el-radio-group>
+        </el-form-item>
+        <el-form-item label="入场日期">
+          <el-date-picker
+            v-model="signalForm.entry_date"
+            type="date"
+            value-format="YYYY-MM-DD"
+            placeholder="选择日期"
+            :clearable="false"
+            style="width: 100%"
+          />
+        </el-form-item>
+        <el-form-item label="入场时间">
+          <el-time-picker
+            v-model="signalForm.entry_time"
+            format="HH:mm:ss"
+            value-format="HH:mm:ss"
+            placeholder="选择时间"
+            style="width: 100%"
+          />
+        </el-form-item>
+        <el-form-item label="入场价格">
+          <el-input-number v-model="signalForm.entry_price" :min="0" :step="0.1" :precision="2" style="width: 100%" />
+        </el-form-item>
+        <el-form-item label="入场手数">
+          <el-input-number v-model="signalForm.entry_volume" :min="1" :max="100" style="width: 100%" />
+        </el-form-item>
+        <el-form-item label="建仓成交手数">
+          <el-input-number v-model="signalForm.entry_filled_volume" :min="0" :max="100" style="width: 100%" />
+        </el-form-item>
+        <el-form-item label="退场日期">
+          <el-date-picker
+            v-model="signalForm.exit_date"
+            type="date"
+            value-format="YYYY-MM-DD"
+            placeholder="选择日期"
+            style="width: 100%"
+          />
+        </el-form-item>
+        <el-form-item label="退场时间">
+          <el-time-picker
+            v-model="signalForm.exit_time"
+            format="HH:mm:ss"
+            value-format="HH:mm:ss"
+            placeholder="选择时间"
+            style="width: 100%"
+          />
+        </el-form-item>
+        <el-form-item label="退场价格">
+          <el-input-number v-model="signalForm.exit_price" :min="0" :step="0.1" :precision="2" style="width: 100%" />
+        </el-form-item>
+        <el-form-item label="退场原因">
+          <el-input v-model="signalForm.exit_reason" placeholder="退场原因" />
+        </el-form-item>
+        <el-form-item label="退出成交手数">
+          <el-input-number v-model="signalForm.exit_filled_volume" :min="0" :max="100" style="width: 100%" />
+        </el-form-item>
+        <el-alert
+          type="warning"
+          :closable="false"
+          title="成交手数与退场日期为台账修正（标记人工已完成的建仓/退出），不会触发实际报单"
+        />
+      </el-form>
+      <template #footer>
+        <el-button @click="signalDialogVisible = false">取消</el-button>
+        <el-button type="primary" @click="handleSaveSignal" :loading="saveSignalLoading">保存</el-button>
+      </template>
+    </el-dialog>
 
     <!-- 添加/编辑持仓对话框 -->
     <el-dialog
@@ -440,15 +534,36 @@ const paramsForm = ref<Record<string, any>>({
   force_exit_time: '14:55:00'
 })
 
+const signalDialogVisible = ref(false)
+const signalDialogIsAdd = ref(false)
 const signalForm = ref<any>({
-  side: 0,
+  signal_id: '',
+  side: 1,
+  entry_date: '',
   entry_time: '',
   entry_price: 0,
   entry_volume: 1,
+  entry_filled_volume: 0,
+  exit_date: '',
   exit_time: '',
   exit_price: 0,
-  exit_reason: ''
+  exit_reason: '',
+  exit_filled_volume: 0
 })
+// 弹窗净头寸随表单实时计算 = (建仓成交 - 退出成交) × 方向
+const signalDialogNet = computed(
+  () =>
+    ((signalForm.value.entry_filled_volume || 0) - (signalForm.value.exit_filled_volume || 0)) *
+    (signalForm.value.side || 0)
+)
+
+// 持仓净头寸 = 多头 - 空头
+const posNetVolume = computed(() => (strategy.value?.pos_long || 0) - (strategy.value?.pos_short || 0))
+// 信号净头寸合计（台账口径，前端按信号列表汇总）与持仓净头寸对账
+const signalNetTotal = computed(
+  () => ((strategy.value?.signals || []) as any[]).reduce((sum, s) => sum + signalNetVolume(s), 0)
+)
+const signalNetMismatch = computed(() => signalNetTotal.value !== posNetVolume.value)
 
 const positionForm = ref<any>({
   pos_long: 0,
@@ -530,6 +645,51 @@ function formatDateTime(dateStr: string | undefined): string {
   })
 }
 
+function fmtSignalTime(date?: string, time?: string | null): string {
+  if (!date && !time) return '-'
+  return [date, time].filter(Boolean).join(' ')
+}
+
+function getSignalStatus(sig: any): { text: string; type: string } {
+  // 状态统一本地推导（入场中/持仓中/退出中/已结束，逻辑与后端Signal.status一致），
+  // 列表与编辑弹窗共用同一口径，编辑表单改动时弹窗内实时联动
+  const text = deriveSignalStatus(sig)
+  const types: Record<string, string> = {
+    入场中: 'info',
+    持仓中: 'warning',
+    退出中: 'primary',
+    已结束: 'success'
+  }
+  return { text, type: types[text] || 'info' }
+}
+
+function deriveSignalStatus(sig: any): string {
+  const vol = Math.abs(sig.entry_volume || 0)
+  if (sig.exit_date) {
+    const exitFilled = sig.exit_filled_volume || 0
+    // 该退的都退了（含无建仓成交的作废信号）即结束
+    return exitFilled >= vol || exitFilled >= (sig.entry_filled_volume || 0) ? '已结束' : '退出中'
+  }
+  return (sig.entry_filled_volume || 0) < vol ? '入场中' : '持仓中'
+}
+
+function signalNetVolume(sig: any): number {
+  // 信号净头寸 = (建仓成交 - 退出成交) × 方向
+  return ((sig.entry_filled_volume || 0) - (sig.exit_filled_volume || 0)) * (sig.side || 0)
+}
+
+function fmtNetVolume(net: number): string {
+  if (net > 0) return `+${net}`
+  return `${net}`
+}
+
+function todayStr(): string {
+  const d = new Date()
+  const m = String(d.getMonth() + 1).padStart(2, '0')
+  const day = String(d.getDate()).padStart(2, '0')
+  return `${d.getFullYear()}-${m}-${day}`
+}
+
 function getOffsetText(offset: string | undefined): string {
   const map: Record<string, string> = {
     'OPEN': '开',
@@ -576,18 +736,6 @@ async function loadStrategy() {
         ...params,
         ...extParams
       }
-    }
-
-    // 初始化信号表单
-    const signal = strategy.value.signal || {}
-    signalForm.value = {
-      side: signal.side || 0,
-      entry_time: signal.entry_time || '',
-      entry_price: signal.entry_price || 0,
-      entry_volume: signal.entry_volume || paramsForm.value.volume_per_trade || 1,
-      exit_time: signal.exit_time || '',
-      exit_price: signal.exit_price || 0,
-      exit_reason: signal.exit_reason || ''
     }
 
     // 初始化持仓表单（独立）
@@ -683,11 +831,64 @@ async function handleSaveParams() {
   }
 }
 
+function handleEditSignal(row: any) {
+  signalDialogIsAdd.value = false
+  signalForm.value = {
+    signal_id: row.signal_id || '',
+    side: row.side > 0 ? 1 : -1,
+    entry_date: row.entry_date || '',
+    entry_time: row.entry_time || '',
+    entry_price: row.entry_price || 0,
+    entry_volume: Math.abs(row.entry_volume || 0) || 1,
+    entry_filled_volume: row.entry_filled_volume || 0,
+    exit_date: row.exit_date || '',
+    exit_time: row.exit_time || '',
+    exit_price: row.exit_price || 0,
+    exit_reason: row.exit_reason || '',
+    exit_filled_volume: row.exit_filled_volume || 0
+  }
+  signalDialogVisible.value = true
+}
+
+function handleAddSignal() {
+  signalDialogIsAdd.value = true
+  signalForm.value = {
+    signal_id: '',
+    side: 1,
+    entry_date: todayStr(),
+    entry_time: '',
+    entry_price: 0,
+    entry_volume: paramsForm.value.volume_per_trade || 1,
+    entry_filled_volume: 0,
+    exit_date: '',
+    exit_time: '',
+    exit_price: 0,
+    exit_reason: '',
+    exit_filled_volume: 0
+  }
+  signalDialogVisible.value = true
+}
+
 async function handleSaveSignal() {
+  if ((signalForm.value.entry_filled_volume || 0) > (signalForm.value.entry_volume || 0)) {
+    ElMessage.warning('建仓成交手数不能大于入场手数')
+    return
+  }
+  if ((signalForm.value.exit_filled_volume || 0) > (signalForm.value.entry_filled_volume || 0)) {
+    ElMessage.warning('退出成交手数不能大于建仓成交手数')
+    return
+  }
+  if ((signalForm.value.exit_filled_volume || 0) > 0 && !signalForm.value.exit_date) {
+    ElMessage.warning('设置退出成交手数前请先选择退场日期')
+    return
+  }
   saveSignalLoading.value = true
   try {
-    await strategyApi.updateStrategySignal(strategyId, signalForm.value, store.selectedAccountId || undefined)
+    const body: any = { ...signalForm.value, exit_date: signalForm.value.exit_date || '' }
+    if (signalDialogIsAdd.value) body.add = true
+    await strategyApi.updateStrategySignal(strategyId, body, store.selectedAccountId || undefined)
     ElMessage.success('信号保存成功')
+    signalDialogVisible.value = false
     await loadStrategy()
   } catch (error: any) {
     ElMessage.error(`保存信号失败: ${error.message}`)

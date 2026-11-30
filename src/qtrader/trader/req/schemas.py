@@ -41,6 +41,8 @@ class StrategyRes(BaseModel):
     base_params: list[dict[str, Any]] = []
     ext_params: list[dict[str, Any]] = []
     signal: dict[str, Any] | None = None
+    # 今日有效信号列表（未结束 + 今日退出，详情页展示）
+    signals: list[dict[str, Any]] = []
     pos_long: int = 0
     pos_short: int = 0
     positions: list[StrategyPositionRes] = []

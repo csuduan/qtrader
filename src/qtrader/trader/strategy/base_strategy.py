@@ -4,11 +4,10 @@
 """
 
 import asyncio
-import contextlib
 from datetime import datetime, time, timedelta
 from typing import TYPE_CHECKING, Any, cast
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, computed_field
 
 from qtrader.models.object import (
     BarData,
@@ -88,21 +87,71 @@ class BaseParam(BaseModel):
 
 
 class Signal(BaseModel):
-    """策略信号基类"""
+    """
+    策略信号（统一模型）
 
-    side: int = 0  # 信号方向: 1多头, -1空头, 0无信号
-    entry_price: float = 0.0  # 开仓价格
-    entry_time: time | None = None  # 开仓时间
-    entry_volume: int = 0  # 开仓目标手数
-    exit_price: float = 0.0  # 平仓价格
-    exit_time: time | None = None  # 平仓时间
+    一条信号 = 一笔目标持仓的一生：策略产出信号（意图），交易层发cmd执行，
+    信号与cmd一对多（执行失败可再触发新cmd，回报按 cmd.signal_id 路由回填）。
+    方向由 entry_volume 符号表达（正多负空），side 为派生的兼容字段。
+    """
+
+    signal_id: str = ""  # 确定性ID: {strategy_id}.{entry_date}[.seq]，重启/回播幂等
+    symbol: str = ""  # 目标合约
+    entry_date: str = ""  # 建仓交易日 YYYY-MM-DD
+    entry_time: time | None = None  # 建仓时刻
+    entry_volume: int = 0  # 目标手数（带符号: 正多负空）
+    entry_price: float = 0.0  # 建仓信号价
+    entry_reason: str = ""  # 建仓原因（满足的条件）
+    entry_fill_price: float = 0.0  # 建仓实际成交均价（各cmd成交加权）
+    entry_filled_volume: int = 0  # 建仓累计成交手数
+    exit_date: str = ""  # 平仓交易日 YYYY-MM-DD（空=未触发退出）
+    exit_time: time | None = None  # 平仓时刻
+    exit_price: float = 0.0  # 平仓信号价
     exit_reason: str = ""  # 平仓原因
+    exit_fill_price: float = 0.0  # 平仓实际成交均价
+    exit_filled_volume: int = 0  # 平仓累计成交手数
+
+    @computed_field  # type: ignore[prop-decorator]
+    @property
+    def side(self) -> int:
+        """信号方向（兼容字段）: 1多头, -1空头, 0无信号"""
+        if self.entry_volume > 0:
+            return 1
+        if self.entry_volume < 0:
+            return -1
+        return 0
+
+    @computed_field  # type: ignore[prop-decorator]
+    @property
+    def status(self) -> str:
+        """执行状态（派生自成交事实，不存储）: 入场中/持仓中/退出中/已结束"""
+        vol = abs(self.entry_volume)
+        if self.exit_date:
+            # 该退的都退了（含无建仓成交的作废信号）即结束
+            if (
+                self.exit_filled_volume >= vol
+                or self.exit_filled_volume >= self.entry_filled_volume
+            ):
+                return "已结束"
+            return "退出中"
+        if self.entry_filled_volume < vol:
+            return "入场中"
+        return "持仓中"
+
+    def is_entry_done(self) -> bool:
+        """建仓是否已全部成交"""
+        return self.entry_filled_volume >= abs(self.entry_volume) > 0
+
+    def is_exit_done(self) -> bool:
+        """平仓是否已全部成交（未触发退出时视为未完成）"""
+        return bool(self.exit_date) and self.exit_filled_volume >= abs(self.entry_volume)
 
     def __str__(self) -> str:
         return (
-            f"Signal(side={self.side}, "
-            f"entry_price={self.entry_price}, entry_time={self.entry_time}, exit_price={self.exit_price}, "
-            f"exit_time={self.exit_time}, exit_reason={self.exit_reason})"
+            f"Signal(id={self.signal_id}, {self.symbol} vol={self.entry_volume}, "
+            f"entry={self.entry_price}@{self.entry_date} {self.entry_time}, "
+            f"exit={self.exit_price}@{self.exit_date} {self.exit_time}, "
+            f"exit_reason={self.exit_reason})"
         )
 
 
@@ -136,8 +185,8 @@ class BaseStrategy:
         # 策略持仓管理: {symbol -> PositionData}
         self._positions: dict[str, PositionData] = {}
 
-        # 信号
-        self.signal: Signal | None = None
+        # 信号列表（一个策略可有多条信号，如ASYM批次叠仓）
+        self.signals: list[Signal] = []
 
         # 暂停状态
         self.opening_paused: bool = False
@@ -149,6 +198,19 @@ class BaseStrategy:
 
         # 后台任务引用（防止fire-and-forget任务被GC回收）
         self._bg_tasks: set[asyncio.Task[None]] = set()
+
+    @property
+    def signal(self) -> Signal | None:
+        """当前活跃信号（列表最后一条），兼容单信号策略的读写习惯"""
+        return self.signals[-1] if self.signals else None
+
+    @signal.setter
+    def signal(self, value: Signal | None) -> None:
+        """赋值追加新信号，置None清空信号列表（日内策略每日重置用）"""
+        if value is None:
+            self.signals = []
+        else:
+            self.signals.append(value)
 
     async def init(self, trading_day: datetime) -> bool:
         """策略初始化"""
@@ -231,8 +293,30 @@ class BaseStrategy:
         )
 
     def get_signal(self) -> (dict[str, Any]) | None:
-        """获取当前信号"""
-        return self.signal.model_dump() if self.signal else None
+        """获取今日最新一条信号（列表页展示用；无entry_date的历史/手动信号视为今日）"""
+        today = self._today_str()
+        today_signals = [s for s in self.signals if s.entry_date in ("", today)]
+        return today_signals[-1].model_dump() if today_signals else None
+
+    def get_signals(self) -> list[dict[str, Any]]:
+        """获取全部信号（含历史批次）"""
+        return [s.model_dump() for s in self.signals]
+
+    def get_today_signals(self) -> list[dict[str, Any]]:
+        """获取今日有效信号：未结束 + 已结束但退出日期是今日（详情页展示用，按入场时间倒序）"""
+        today = self._today_str()
+        signals = [s for s in self.signals if not s.exit_date or s.exit_date == today]
+        signals.sort(key=lambda s: (s.entry_date, s.entry_time or time.min), reverse=True)
+        return [s.model_dump() for s in signals]
+
+    def _today_str(self) -> str:
+        """当前交易日字符串"""
+        return self.trading_day.strftime("%Y-%m-%d") if self.trading_day else ""
+
+    def _new_signal_id(self, entry_date: str) -> str:
+        """生成确定性信号ID（同日多条时加序号，重启/回播幂等）"""
+        seq = sum(1 for s in self.signals if s.entry_date == entry_date) + 1
+        return f"{self.strategy_id}.{entry_date}.{seq}"
 
     def get_indicators(self) -> dict[str, Any] | None:
         """获取当日盘中指标数据（子类按需重写，默认无指标图）"""
@@ -285,21 +369,68 @@ class BaseStrategy:
         更新策略信号（只更新内存，不写入文件）
 
         Args:
-            signal: 要更新的信号字典
+            data: 要更新的信号字典，带 signal_id 时定位对应信号，否则更新最新一条
         """
-        if not self.signal:
+        data = dict(data)
+        signal_id = data.pop("signal_id", "")
+        sig = self.signal
+        if signal_id:
+            sig = next((s for s in self.signals if s.signal_id == signal_id), None)
+            if sig is None:
+                logger.warning(f"策略 [{self.strategy_id}] 信号更新失败: 未找到信号 [{signal_id}]")
+                return
+        if not sig:
             self.signal = Signal()
+            sig = self.signal
+
+        # side 为派生的兼容字段：前端传 side(+可选无符号entry_volume) 时转为带符号手数
+        side = data.pop("side", None)
+        if side:
+            base_vol = abs(int(data.get("entry_volume") or 0)) or abs(sig.entry_volume)
+            data["entry_volume"] = base_vol * int(side)
+
+        # 一致性校验：手数链 退出成交 ≤ 建仓成交 ≤ |入场手数|；退出成交以退出日期为前提
+        new_entry_volume = int(data.get("entry_volume", sig.entry_volume) or 0)
+        new_entry_filled = int(data.get("entry_filled_volume", sig.entry_filled_volume) or 0)
+        new_exit_filled = int(data.get("exit_filled_volume", sig.exit_filled_volume) or 0)
+        new_exit_date = data.get("exit_date", sig.exit_date) or ""
+        if new_entry_filled > abs(new_entry_volume):
+            raise ValueError("建仓成交手数不能大于入场手数")
+        if new_exit_filled > new_entry_filled:
+            raise ValueError("退出成交手数不能大于建仓成交手数")
+        if new_exit_filled > 0 and not new_exit_date:
+            raise ValueError("设置退出成交手数需先设置退出日期")
 
         # 更新信号
         for key, value in data.items():
-            if hasattr(self.signal, key):
-                # 处理datetime类型的参数
+            if hasattr(sig, key):
+                # 时刻字段：字符串转time，空串归一为None
                 if key in ["entry_time", "exit_time"] and isinstance(value, str):
-                    with contextlib.suppress(ValueError):
-                        value = datetime.fromisoformat(value)
-                setattr(self.signal, key, value)
+                    value = time.fromisoformat(value) if value else None
+                setattr(sig, key, value)
 
-        logger.info(f"策略 [{self.strategy_id}] 信号已更新: side={self.signal.side}")
+        logger.info(f"策略 [{self.strategy_id}] 信号已更新: side={sig.side}")
+
+    def add_signal(self, data: dict[str, Any]) -> None:
+        """
+        添加一条新信号（只更新内存，不写入文件）
+
+        Args:
+            data: 信号字段字典（无需 signal_id，自动生成）
+        """
+        today = self._today_str()
+        sig = Signal(
+            signal_id=self._new_signal_id(today),
+            symbol=self.symbol,
+            entry_date=today,
+        )
+        self.signal = sig
+        try:
+            self.update_signal({**data, "signal_id": sig.signal_id})
+        except Exception:
+            self.signals.remove(sig)
+            raise
+        logger.info(f"策略 [{self.strategy_id}] 信号已添加: {sig.signal_id}")
 
     def clear_signal(self) -> None:
         """清除策略信号（无信号状态）"""
@@ -460,6 +591,7 @@ class BaseStrategy:
                 direction=Direction.SELL if signal.side == 1 else Direction.BUY,
                 volume=pos,
                 price=0,
+                signal_id=signal.signal_id,
             )
             await self.send_order_cmds([exit_cmd])
 
@@ -506,6 +638,7 @@ class BaseStrategy:
                 direction=Direction.BUY if signal.side == 1 else Direction.SELL,
                 volume=self.volume - pos,
                 price=0,
+                signal_id=signal.signal_id,
             )
             await self.send_order_cmds([entry_cmd])
 
@@ -678,11 +811,44 @@ class BaseStrategy:
             elif cmd.offset == Offset.CLOSE:
                 self.closing_paused = True
 
+        # 信号成交回填（按signal_id路由，一对多场景累计各cmd成交）
+        if cmd.signal_id and cmd.filled_volume > 0:
+            sig = next((s for s in self.signals if s.signal_id == cmd.signal_id), None)
+            if sig is not None:
+                self._accumulate_signal_fill(sig, cmd)
+
         # 从pending列表中移除完成的指令
         if cmd in self._pending_cmds:
             self._pending_cmds.remove(cmd)
         # 保存到历史
         self._hist_cmds[cmd.cmd_id] = cmd
+
+    def _accumulate_signal_fill(self, sig: Signal, cmd: OrderCmd) -> None:
+        """把cmd成交累计到信号上（加权均价），并触发子类钩子"""
+        # 腿判定：顺信号方向为建仓腿、逆向为退出腿
+        # （锁仓下开平标志与语义解耦——平空激活是CLOSE、锁仓退出是OPEN，但方向不变）
+        if (cmd.direction == Direction.BUY) == (sig.side == 1):
+            total = sig.entry_filled_volume + cmd.filled_volume
+            sig.entry_fill_price = (
+                sig.entry_fill_price * sig.entry_filled_volume
+                + cmd.filled_price * cmd.filled_volume
+            ) / total
+            sig.entry_filled_volume = total
+        else:
+            total = sig.exit_filled_volume + cmd.filled_volume
+            sig.exit_fill_price = (
+                sig.exit_fill_price * sig.exit_filled_volume + cmd.filled_price * cmd.filled_volume
+            ) / total
+            sig.exit_filled_volume = total
+        logger.info(
+            f"策略 [{self.strategy_id}] 信号成交回填: {sig.signal_id} "
+            f"开{sig.entry_filled_volume}手@{sig.entry_fill_price:.2f} "
+            f"平{sig.exit_filled_volume}手@{sig.exit_fill_price:.2f}"
+        )
+        self._on_signal_fill(sig, cmd)
+
+    def _on_signal_fill(self, sig: Signal, cmd: OrderCmd) -> None:
+        """信号成交回填钩子（子类重写，如持久化信号状态）"""
 
     def get_trading_status(self) -> str:
         """是否正在交易中(开仓中，平仓中)"""
@@ -796,6 +962,10 @@ class BaseStrategy:
     def _has_pending_cmd(self) -> bool:
         """是否有进行中的指令"""
         return any(not cmd.is_finished for cmd in self._pending_cmds)
+
+    def _has_pending_signal_cmd(self, signal_id: str) -> bool:
+        """指定信号是否有进行中的指令（1:N重试的幂等保护）"""
+        return any(cmd.signal_id == signal_id and not cmd.is_finished for cmd in self._pending_cmds)
 
     def _has_pending_open_cmd(self) -> bool:
         """是否有进行中的开仓指令"""
