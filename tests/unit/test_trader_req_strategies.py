@@ -580,6 +580,84 @@ class TestStrategyOrderCmds:
 
 
 @pytest.mark.unit
+class TestClosePositionPair:
+    """平多空对（串行双腿，避免自成交）"""
+
+    def _engine_with_pair(self, mock_trader, pos_long: int = 3, pos_short: int = 2) -> MagicMock:
+        engine = with_strategy(mock_trader, make_strategy())
+        engine.std_symbol.side_effect = lambda s: s
+        engine.get_position.return_value = PositionData(
+            symbol="IM2603", exchange="CFFEX", pos_long_yd=pos_long, pos_short_yd=pos_short
+        )
+        engine.insert_order_cmd = Mock()
+        return engine
+
+    @pytest.mark.asyncio
+    async def test_close_pair_serial_legs(self, mock_trader, handler):
+        """先平多（SELL），第一腿完结后才发平空（BUY）"""
+        engine = self._engine_with_pair(mock_trader)
+
+        r = await handler._req_close_position_pair({"symbol": "IM2603", "volume": 5})
+
+        assert r["success"] is True
+        # 手数按双腿较小持仓封顶：min(5, 3, 2) = 2
+        engine.insert_order_cmd.assert_called_once()
+        leg1 = engine.insert_order_cmd.call_args[0][0]
+        assert (leg1.direction, leg1.offset, leg1.volume) == ("SELL", "CLOSE", 2)
+        assert leg1.source == "手动平对"
+        assert r["cmd_id"] == leg1.cmd_id
+
+        # 第一腿未完结时回调不发第二腿
+        leg1.on_change(leg1)
+        engine.insert_order_cmd.assert_called_once()
+
+        # 第一腿完结后发出第二腿（平空 BUY）
+        leg1.status = "FINISHED"
+        leg1.on_change(leg1)
+        assert engine.insert_order_cmd.call_count == 2
+        leg2 = engine.insert_order_cmd.call_args[0][0]
+        assert (leg2.direction, leg2.offset, leg2.volume) == ("BUY", "CLOSE", 2)
+        assert r["cmd_id_leg2"] == leg2.cmd_id
+
+    @pytest.mark.asyncio
+    async def test_close_pair_no_position(self, mock_trader, handler):
+        engine = self._engine_with_pair(mock_trader)
+        engine.get_position.return_value = None
+
+        r = await handler._req_close_position_pair({"symbol": "IM2603", "volume": 1})
+
+        assert r["success"] is False
+        assert "无 IM2603 持仓" in r["message"]
+        engine.insert_order_cmd.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_close_pair_single_side_only(self, mock_trader, handler):
+        engine = self._engine_with_pair(mock_trader, pos_long=3, pos_short=0)
+
+        r = await handler._req_close_position_pair({"symbol": "IM2603", "volume": 1})
+
+        assert r["success"] is False
+        assert "无多空对持仓可平" in r["message"]
+        engine.insert_order_cmd.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_close_pair_invalid_params(self, mock_trader, handler):
+        self._engine_with_pair(mock_trader)
+
+        r = await handler._req_close_position_pair({"symbol": "IM2603"})
+        assert r["success"] is False
+
+        r = await handler._req_close_position_pair({"symbol": "IM2603", "volume": 0})
+        assert r["success"] is False
+        assert "大于0" in r["message"]
+
+    @pytest.mark.asyncio
+    async def test_close_pair_no_engine(self, mock_trader, handler):
+        r = await handler._req_close_position_pair({"symbol": "IM2603", "volume": 1})
+        assert r["success"] is False
+
+
+@pytest.mark.unit
 class TestRotationHandlers:
     """换仓指令查询与操作"""
 

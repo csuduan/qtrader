@@ -107,7 +107,7 @@
         </el-table-column>
       </el-table>
       <div class="text-sm text-gray-500" style="margin-top: 8px">
-        价格留空或0为市价；平多/平空通过报单指令执行，自动按今昨仓拆分
+        价格留空或0为市价；平多/平空通过报单指令执行，自动按今昨仓拆分；平多空对按双腿较小持仓量串行平仓（先平多再平空），避免自成交
       </div>
       <template #footer>
         <el-button @click="showCloseDialog = false">取消</el-button>
@@ -116,6 +116,9 @@
         </el-button>
         <el-button type="primary" @click="handleClosePositionConfirm('BUY')" :loading="closing">
           平空
+        </el-button>
+        <el-button type="warning" @click="handleClosePairConfirm" :loading="closing">
+          平多空对
         </el-button>
       </template>
     </el-dialog>
@@ -402,6 +405,50 @@ async function handleClosePositionConfirm(direction: 'BUY' | 'SELL') {
       ElMessage.error(`部分平仓指令发送失败: ${failed.join('; ')}`)
     } else {
       ElMessage.success(`平仓指令已发送 (${valid.length} 个合约)`)
+      showCloseDialog.value = false
+    }
+  } finally {
+    closing.value = false
+  }
+}
+
+async function handleClosePairConfirm() {
+  if (!store.selectedAccountId) {
+    ElMessage.error('请先选择账户')
+    return
+  }
+
+  // 平对子手数按双腿较小持仓封顶
+  const valid = closeRows.value
+    .map(row => ({ ...row, volume: Math.min(row.volume, row.pos_long, row.pos_short) }))
+    .filter(row => row.volume > 0)
+  if (valid.length === 0) {
+    ElMessage.warning('没有可平的多空对持仓')
+    return
+  }
+
+  closing.value = true
+  const failed: string[] = []
+  try {
+    for (const row of valid) {
+      try {
+        await orderCmdApi.closePair(
+          {
+            symbol: row.symbol,
+            volume: row.volume,
+            price: row.price || 0
+          },
+          store.selectedAccountId
+        )
+      } catch (error: any) {
+        failed.push(`${row.symbol}: ${error.message}`)
+      }
+    }
+
+    if (failed.length > 0) {
+      ElMessage.error(`部分平多空对指令发送失败: ${failed.join('; ')}`)
+    } else {
+      ElMessage.success(`平多空对指令已发送 (${valid.length} 个合约，先平多再平空串行执行)`)
       showCloseDialog.value = false
     }
   } finally {

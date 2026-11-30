@@ -147,6 +147,62 @@ async def send_order_cmd(
         return error_response(message=f"发送报单指令失败: {e}")
 
 
+@router.post("/close-pair")
+async def close_position_pair(
+    request: dict[str, Any] = Body(..., description="平多空对请求"),
+    account_id: str = Query(..., description="账户ID"),
+    trading_manager: TradingManager = Depends(get_trading_manager),
+) -> Response:
+    """
+    平多空对：同合约多空双腿串行平仓（先平多再平空，避免自成交）
+
+    Args:
+        request: {"symbol": "合约代码", "volume": 手数, "price": 目标价格(0表示市价)}
+        account_id: 账户ID
+    """
+    try:
+        trader = trading_manager.get_trader(account_id)
+        if not trader:
+            return error_response(code=404, message=f"账户 [{account_id}] 不存在")
+
+        symbol = request.get("symbol")
+        volume = request.get("volume")
+        price = request.get("price", 0)
+
+        if not symbol or volume is None:
+            return error_response(message="缺少必要参数: symbol, volume")
+
+        try:
+            volume = int(volume)
+            if volume <= 0:
+                return error_response(message="volume 必须大于0")
+        except (ValueError, TypeError):
+            return error_response(message="volume 必须是整数")
+
+        try:
+            price = float(price) if price is not None else 0
+        except (ValueError, TypeError):
+            return error_response(message="price 必须是数字")
+
+        result = await trader.send_request(
+            "close_position_pair",
+            {"symbol": symbol, "volume": volume, "price": price},
+            timeout=10.0,
+        )
+
+        if result and result.get("success"):
+            return success_response(
+                message="平多空对指令已发送（先平多再平空，串行执行）",
+                data={"cmd_id": result.get("cmd_id"), "cmd_id_leg2": result.get("cmd_id_leg2")},
+            )
+        return error_response(
+            message=result.get("message", "平多空对失败") if result else "平多空对失败"
+        )
+    except Exception as e:
+        logger.exception("平多空对失败")
+        return error_response(message=f"平多空对失败: {e}")
+
+
 @router.post("/{cmd_id}/cancel")
 async def cancel_order_cmd(
     cmd_id: str,

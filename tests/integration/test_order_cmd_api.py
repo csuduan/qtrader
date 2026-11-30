@@ -332,3 +332,83 @@ class TestCancelOrderCmd:
         body = resp.json()
         assert body["code"] == 500
         assert "取消报单指令失败" in body["message"]
+
+
+@pytest.mark.integration
+class TestClosePositionPair:
+    """平多空对 POST /api/order-cmd/close-pair"""
+
+    def payload(self, **overrides) -> dict:
+        base = {"symbol": "SHFE.rb2505", "volume": 2, "price": 0}
+        base.update(overrides)
+        return base
+
+    def test_close_pair_success(self, client, mock_trading_manager):
+        trader = make_trader()
+        trader.send_request = AsyncMock(
+            return_value={"success": True, "cmd_id": "cmd_1", "cmd_id_leg2": "cmd_2"}
+        )
+        mock_trading_manager.get_trader = MagicMock(return_value=trader)
+
+        resp = client.post(
+            f"{BASE}/close-pair", params={"account_id": ACCOUNT}, json=self.payload()
+        )
+
+        assert resp.status_code == 200
+        body = resp.json()
+        assert body["code"] == 0
+        assert body["data"] == {"cmd_id": "cmd_1", "cmd_id_leg2": "cmd_2"}
+        trader.send_request.assert_awaited_once_with(
+            "close_position_pair",
+            {"symbol": "SHFE.rb2505", "volume": 2, "price": 0.0},
+            timeout=10.0,
+        )
+
+    def test_close_pair_missing_params(self, client, mock_trading_manager):
+        trader = make_trader()
+        mock_trading_manager.get_trader = MagicMock(return_value=trader)
+
+        resp = client.post(
+            f"{BASE}/close-pair", params={"account_id": ACCOUNT}, json={"symbol": "SHFE.rb2505"}
+        )
+
+        assert resp.json()["code"] != 0
+        assert "缺少必要参数" in resp.json()["message"]
+        trader.send_request.assert_not_awaited()
+
+    def test_close_pair_invalid_volume(self, client, mock_trading_manager):
+        trader = make_trader()
+        mock_trading_manager.get_trader = MagicMock(return_value=trader)
+
+        resp = client.post(
+            f"{BASE}/close-pair",
+            params={"account_id": ACCOUNT},
+            json=self.payload(volume=0),
+        )
+
+        assert "volume 必须大于0" in resp.json()["message"]
+        trader.send_request.assert_not_awaited()
+
+    def test_close_pair_trader_not_found(self, client, mock_trading_manager):
+        mock_trading_manager.get_trader = MagicMock(return_value=None)
+
+        resp = client.post(
+            f"{BASE}/close-pair", params={"account_id": ACCOUNT}, json=self.payload()
+        )
+
+        assert resp.status_code == 400
+        assert resp.json()["code"] == 404
+
+    def test_close_pair_rejected_by_trader(self, client, mock_trading_manager):
+        trader = make_trader()
+        trader.send_request = AsyncMock(
+            return_value={"success": False, "message": "无多空对持仓可平"}
+        )
+        mock_trading_manager.get_trader = MagicMock(return_value=trader)
+
+        resp = client.post(
+            f"{BASE}/close-pair", params={"account_id": ACCOUNT}, json=self.payload()
+        )
+
+        assert resp.json()["code"] != 0
+        assert "无多空对持仓可平" in resp.json()["message"]

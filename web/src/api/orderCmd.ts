@@ -37,5 +37,20 @@ export const orderCmdApi = {
       params.account_id = accountId
     }
     return request.post(`/order-cmd/${cmdId}/cancel`, null, { params })
+  },
+
+  async closePair(
+    data: {
+      symbol: string
+      volume: number
+      price: number
+    },
+    accountId?: string
+  ): Promise<{ cmd_id: string; cmd_id_leg2: string }> {
+    const params: any = {}
+    if (accountId) {
+      params.account_id = accountId
+    }
+    return request.post('/order-cmd/close-pair', data, { params })
   }
 }

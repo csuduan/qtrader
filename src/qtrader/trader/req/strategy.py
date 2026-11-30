@@ -656,3 +656,73 @@ class StrategyReqHandler(BaseReqHandler):
         except Exception as e:
             logger.exception("发送报单指令失败")
             return {"success": False, "message": f"发送失败: {e}"}
+
+    @request("close_position_pair")
+    async def _req_close_position_pair(self, data: dict[str, Any]) -> dict[str, Any]:
+        """
+        平多空对：同合约多空双腿串行平仓（先平多再平空）。
+        双腿同时挂出时，薄盘口下先挂出的剩余单会成为最优对手价，
+        可能被自己的后一腿撮合（自成交），故第一腿完结后才发第二腿。
+        """
+        engine = self.trader.trading_engine
+        if engine is None:
+            return {"success": False, "message": "交易引擎未初始化"}
+
+        symbol = data.get("symbol")
+        volume = data.get("volume")
+        price = data.get("price", 0)
+        if not symbol or volume is None:
+            return {"success": False, "message": "缺少必要参数: symbol, volume"}
+        try:
+            volume = int(volume)
+            price = float(price) if price is not None else 0
+        except (ValueError, TypeError):
+            return {"success": False, "message": "volume/price 参数无效"}
+        if volume <= 0:
+            return {"success": False, "message": "volume 必须大于0"}
+
+        position = engine.get_position(engine.std_symbol(symbol))
+        if not position:
+            return {"success": False, "message": f"账户无 {symbol} 持仓"}
+        pair_volume = min(volume, position.pos_long or 0, position.pos_short or 0)
+        if pair_volume <= 0:
+            return {"success": False, "message": f"{symbol} 无多空对持仓可平"}
+
+        try:
+            from qtrader.models.object import Direction, Offset
+            from qtrader.trader.order_cmd import OrderCmd
+
+            max_split_volume = 5
+            if engine.risk_control and engine.risk_control.config:
+                max_split_volume = engine.risk_control.config.max_split_volume
+
+            def _make_leg(direction: Direction) -> OrderCmd:
+                return OrderCmd(
+                    symbol=symbol,
+                    direction=direction,
+                    offset=Offset.CLOSE,
+                    volume=pair_volume,
+                    price=price,
+                    max_volume_per_order=max_split_volume,
+                    source="手动平对",
+                )
+
+            leg_long = _make_leg(Direction.SELL)  # 第一腿：平多
+            leg_short = _make_leg(Direction.BUY)  # 第二腿：平空
+
+            def _chain_leg2(cmd: Any) -> None:
+                if not cmd.is_finished:
+                    return
+                logger.info(f"平对第一腿完结({cmd.finish_reason})，发出第二腿: {leg_short.cmd_id}")
+                engine.insert_order_cmd(leg_short)
+
+            leg_long.on_change = _chain_leg2
+            engine.insert_order_cmd(leg_long)
+            logger.info(
+                f"账户 [{self.trader.account_id}] 平多空对: "
+                f"{symbol} 双向各{pair_volume}手（先平多再平空，串行）"
+            )
+            return {"success": True, "cmd_id": leg_long.cmd_id, "cmd_id_leg2": leg_short.cmd_id}
+        except Exception as e:
+            logger.exception("平多空对失败")
+            return {"success": False, "message": f"平多空对失败: {e}"}
