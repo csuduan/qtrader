@@ -1,7 +1,7 @@
 # qrader Makefile
 # 常用命令快捷方式
 
-.PHONY: help test test-mypy test-unit test-integration test-api test-e2e test-all test-coverage clean lint check format
+.PHONY: help test test-mypy test-unit test-integration test-api test-e2e test-all test-coverage start stop status clean lint check format
 
 help:  ## 显示帮助信息
 	@echo "qrader 开发命令："
@@ -32,6 +32,15 @@ test-all:  ## 运行自动化测试全链路（mypy → unit → integration；a
 test-coverage:  ## 生成测试覆盖率报告（单元测试层）
 	uv run pytest tests/unit/ --cov=src/qtrader --cov-report=html
 	@echo "覆盖率报告: htmlcov/index.html"
+
+start:  ## 后台启动 Manager（自动带起各 Trader，脚本 scripts/manager.sh）
+	./scripts/manager.sh start
+
+stop:  ## 停止 Manager 及其全部 Trader 子进程
+	./scripts/manager.sh stop
+
+status:  ## 查看 Manager 运行状态
+	./scripts/manager.sh status
 
 clean:  ## 清理测试生成的文件
 	rm -rf .pytest_cache/
