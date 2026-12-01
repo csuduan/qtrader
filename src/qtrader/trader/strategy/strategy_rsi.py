@@ -14,6 +14,11 @@ RSI 可执行策略
 强平标记exit后一律反向开仓锁仓退出（规避平今费，机制见base_strategy），
 跨日未结束信号init时作废退出。锁对子净头寸为0不做清理，
 由后续入场激活自然消耗。
+
+回播（replay_strategy直接调on_bar，此时enabled=False）：期间重建的信号
+标记virtual不落库，实盘行情到达（on_tick/on_bar且enabled=True）时转正
+并落库，引擎随后按最终态补差额；DB恢复的真实信号在回播中被止盈/止损
+标记属实盘状态追记，正常落库。
 """
 
 import contextlib
@@ -205,7 +210,22 @@ class RsiStrategy(BaseStrategy):
         """Tick行情回调：信号执行引擎逐tick向信号目标收敛"""
         if tick.symbol != self.symbol:
             return
+        self._promote_virtual_signals()
         await self.execute_signals()
+
+    def _promote_virtual_signals(self) -> None:
+        """
+        实盘行情到达（enabled=True时的live事件），回播重建的虚拟信号转实盘并落库。
+        回播期间（enabled=False，仅replay_strategy直接调on_bar）产生的信号不落库，
+        避免把"假如全天在线"的推演台账当成实盘事实持久化。
+        """
+        promoted = [s for s in self.signals if s.virtual]
+        if not promoted:
+            return
+        for s in promoted:
+            s.virtual = False
+            logger.info(f"策略 [{self.strategy_id}] 虚拟信号转实盘: {s}")
+        self._save_signals_bg()
 
     async def on_bar(self, bar: BarData) -> None:
         """K线行情回调"""
@@ -213,6 +233,8 @@ class RsiStrategy(BaseStrategy):
             # 只处理指定合约的K线
             if bar.symbol != self.symbol:
                 return
+            if self.enabled:
+                self._promote_virtual_signals()
 
             logger.info(
                 f"策略 [{self.strategy_id}] 收到新bar: {bar.symbol} {bar.interval} {bar.datetime} open：{bar.open_price} close:{bar.close_price} update:{bar.update_time} type:{bar.type}"
@@ -285,6 +307,7 @@ class RsiStrategy(BaseStrategy):
                 entry_price=bar.close_price,
                 entry_time=bar_time,
                 entry_volume=side * self.volume,
+                virtual=not self.enabled,  # 回播期间产生的是虚拟信号，实盘行情到达后转正落库
             )
             self.signals.append(sig)
             self._save_signals_bg()
@@ -341,6 +364,7 @@ class RsiStrategy(BaseStrategy):
             entry_time=bar_time,
             entry_volume=side * self.volume,
             entry_reason=entry_reason,
+            virtual=not self.enabled,  # 回播期间产生的是虚拟信号，实盘行情到达后转正落库
         )
         self.signals.append(sig)
         self._save_signals_bg()

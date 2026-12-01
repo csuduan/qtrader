@@ -114,6 +114,7 @@ class Signal(BaseModel):
     exit_reason: str = ""  # 平仓原因
     exit_fill_price: float = 0.0  # 平仓实际成交均价
     exit_filled_volume: int = 0  # 平仓累计成交手数
+    virtual: bool = False  # 回播重建的虚拟信号（实盘行情到达转实盘前不落库、不驱动交易）
 
     @computed_field  # type: ignore[prop-decorator]
     @property
@@ -576,8 +577,8 @@ class BaseStrategy:
 
     @staticmethod
     def _signal_values(sig: Signal) -> dict[str, Any]:
-        """Signal → signals表字段值（side/status为派生字段不落库）"""
-        return sig.model_dump(exclude={"side", "status"})
+        """Signal → signals表字段值（side/status为派生字段、virtual为内存态，均不落库）"""
+        return sig.model_dump(exclude={"side", "status", "virtual"})
 
     def _signal_from_dict(self, d: dict[str, Any]) -> Signal:
         """旧版KV信号反序列化（子类可重写兼容历史格式）"""
@@ -632,7 +633,7 @@ class BaseStrategy:
             logger.exception("策略 [{}] 加载信号失败", self.strategy_id)
 
     async def _save_signals(self) -> None:
-        """持久化信号到signals表（按signal_id更新或插入）"""
+        """持久化信号到signals表（按signal_id更新或插入；虚拟信号不落库）"""
         account_id = self._account_id()
         if not account_id:
             return
@@ -641,6 +642,9 @@ class BaseStrategy:
                 rows = await fetch_all(session, self._signal_stmt(account_id))
                 existing = {r.signal_id: r for r in rows}
                 for sig in self.signals:
+                    if sig.virtual:
+                        # 回播重建的虚拟信号，转实盘（virtual=False）后才持久化
+                        continue
                     values = self._signal_values(sig)
                     row = existing.get(sig.signal_id)
                     if row:

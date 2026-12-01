@@ -543,6 +543,50 @@ class TestBaseStrategyUpdateSignal:
         assert not deleted
 
 
+# ==================== TestSignalPersistence ====================
+
+
+class TestSignalPersistence:
+    """信号持久化：虚拟信号（回播重建）不落库"""
+
+    def test_signal_values_excludes_virtual(self, strategy: BaseStrategy):
+        """落库字段不含派生/内存态字段"""
+        values = strategy._signal_values(Signal(signal_id="s1", entry_volume=1, virtual=True))
+        assert "virtual" not in values
+        assert "side" not in values
+        assert "status" not in values
+
+    @pytest.mark.asyncio
+    async def test_save_signals_skips_virtual(self, strategy: BaseStrategy, monkeypatch):
+        """虚拟信号不写入signals表，实盘信号正常写入"""
+        added = []
+
+        class FakeSession:
+            def add(self, obj):
+                added.append(obj)
+
+        class FakeCtx:
+            async def __aenter__(self):
+                return FakeSession()
+
+            async def __aexit__(self, *args):
+                return False
+
+        monkeypatch.setattr(
+            "qtrader.trader.strategy.base_strategy.get_async_session", lambda: FakeCtx()
+        )
+        monkeypatch.setattr(
+            "qtrader.trader.strategy.base_strategy.fetch_all", AsyncMock(return_value=[])
+        )
+        await strategy.init(datetime.now())
+        strategy.signal = Signal(signal_id="v1", entry_volume=1, virtual=True)
+        strategy.signal = Signal(signal_id="r1", entry_volume=1)
+
+        await strategy._save_signals()
+
+        assert [po.signal_id for po in added] == ["r1"]
+
+
 # ==================== TestBaseStrategyExecuteSignals ====================
 
 
