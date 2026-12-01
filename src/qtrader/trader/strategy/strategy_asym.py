@@ -8,21 +8,18 @@ IC：ASYM > +0.004 做多，ASYM < -0.006 做空；
 IM：ASYM > +0.006 做多，ASYM < -0.008 做空；
 其余情况（含刚好等于阈值）当日不新增批次。
 
-建仓/退出：信号日 13:35 按信号新建一批（权重±0.5，实际手数由 volume 参数配置），
-下一交易日 14:55 到期在原入场合约退出（换月后新旧批次可分属不同合约）。
+建仓/退出（14:45换仓制）：早盘判定后，14:45比较今日信号方向与存量批次——
+同向则零交易（批次继续持有，可跨多日）；反向或无信号则退出存量批次
+（在原入场合约反向开仓锁仓），有信号时同时新建当日批次开仓。
+换月后老合约上的存量批次于次日14:45强制迁移（平旧开新同向批次）。
 同一合约同向批次叠仓、反向批次按净额抵消，由分合约持仓自然体现。
 
-锁仓交易（lock_position=true）：中金所按时间顺序认定平今（平仓时存在未匹配的
-当日开仓即收平今费，账户级、不区分策略/手动），为彻底规避平今：
-- 入场：持仓中存在锁对子反向腿时优先平仓激活（建仓在当日首笔交易时点，
-  本策略当日尚无开仓，激活腿按普通平仓费），不足再开仓
-- 退出：一律反向开仓锁仓（开仓永不收平今费，无需判断当日开平额度），
-  锁对子净头寸为0不做清理，由后续入场激活消耗
-锁对子净0持有（同向连续信号稳态：隔夜多2空1/空2多1，恒定3手上限）；
-无信号日对子持续挂账至下个信号日激活，保证金占用有界。
-已知暴露（暂不处理，后续优化）：入场激活仍是平仓，若账户其他
-策略/手动单当日已在同合约同方向开仓，该笔平仓会被认定平今；彻底解法为决策点
-改查账户级今仓（trading_engine 持仓的 pos_td）。
+退出平仓（换仓制无需锁仓）：14:45换仓时本策略当日零交易，存量批次均为
+昨仓，退出直接平仓即平昨，不触平今费；反向换仓先开新仓（反向开仓）
+再平旧仓，亦不影响平昨认定。旧日程（13:35建仓+14:55退出）的锁对子
+机制（恒锁退出/入场激活）随之弃用，lock_position强制关闭。
+已知暴露：平仓按账户级时间序认定平今，若同账户其他策略/手动单当日已在
+同合约同方向开仓（如RSI日内），该笔平仓会被认定平今——部署上接受或隔离。
 
 信号即批次：每批对应一条统一 Signal（entry_volume 带符号表达方向），
 信号与报单cmd一对多——建仓/平仓指令失败或未成交时，后续bar自动重发剩余手数，
@@ -30,8 +27,7 @@ IM：ASYM > +0.006 做多，ASYM < -0.008 做空；
 
 系统 M1 为开始时刻标记，与交付口径（结束时刻标记）对应关系：
 - 早盘窗口 09:31-11:30 ↔ 系统bar 09:30-11:29
-- 13:35 建仓时点 ↔ 13:34 bar 收盘
-- 14:55 退出时点 ↔ 14:54 bar 收盘
+- 14:45 换仓时点 ↔ 14:44 bar 收盘
 
 信号状态持久化在 signals 表（每信号一行，按 account_id+signal_id 唯一），重启后恢复，
 旧版 system_params KV 信号自动迁移；"下一交易日到期"由每日策略重置（init）自然推进，
@@ -56,8 +52,7 @@ logger = get_logger(__name__)
 MORNING_START_BAR = time(9, 30)  # 窗口首根（结束口径09:31）
 MORNING_END_BAR = time(11, 29)  # 窗口末根（结束口径11:30）
 MORNING_BARS = 120  # 早盘窗口完整M1根数
-ENTRY_BAR = time(13, 34)  # 建仓触发bar（其收盘即13:35时点价）
-EXIT_BAR = time(14, 54)  # 到期退出触发bar（其收盘即14:55时点价）
+ROLL_BAR = time(14, 44)  # 换仓触发bar（其收盘即14:45时点价）
 
 # 品种默认阈值：(做多阈值, 做空阈值幅度)
 VARIETY_THRESHOLDS: dict[str, tuple[float, float]] = {
@@ -101,7 +96,7 @@ class AsymStrategy(BaseStrategy):
     ASYM 股指择时策略
 
     IC/IM 各配置一个策略实例，独立计算信号和持仓。
-    信号列表即批次台账：每信号日一条Signal，下一交易日14:55到期退出。
+    信号列表即批次台账：14:45换仓——同向批次继续持有，反向/无信号退出。
     """
 
     def __init__(self, strategy_id: str, strategy_config: StrategyConfig):
@@ -135,6 +130,8 @@ class AsymStrategy(BaseStrategy):
             logger.error(f"策略 [{self.strategy_id}] 未配置参数")
             return False
         self.param: AsymParam = AsymParam(**self.config.params)
+        # 换仓制退出恒为平昨直接平仓，无需锁仓（锁对子机制为旧日程所设）
+        self.param.lock_position = False
         self.symbol = self.param.symbol
         self.volume = self.param.volume
 
@@ -149,17 +146,16 @@ class AsymStrategy(BaseStrategy):
                 "asym_short_thr": self._short_thr,
                 "morning_start": MORNING_START_BAR.strftime("%H:%M"),
                 "morning_end": MORNING_END_BAR.strftime("%H:%M"),
-                "entry_time": "13:35",
-                "exit_time": "14:55",
+                "roll_time": ROLL_BAR.strftime("%H:%M"),
             },
         )
         await self._load_signals()
 
-        due = self._due_signals()
-        if due:
+        carried = self._carried_signals()
+        if carried:
             logger.info(
-                f"策略 [{self.strategy_id}] 今日14:55到期信号: "
-                f"{[(s.entry_date, s.symbol, s.entry_volume) for s in due]}"
+                f"策略 [{self.strategy_id}] 结转批次(14:45换仓判定): "
+                f"{[(s.entry_date, s.symbol, s.entry_volume) for s in carried]}"
             )
         logger.info(f"策略 [{self.strategy_id}] 初始化完成")
         return True
@@ -175,8 +171,8 @@ class AsymStrategy(BaseStrategy):
         else:
             logger.info(f"策略 [{self.strategy_id}] ASYM阈值: +{self._long_thr}/-{self._short_thr}")
 
-    def _due_signals(self) -> list[Signal]:
-        """今日到期的未了结信号（建仓日早于今日，周末/节假日由init自然顺延）"""
+    def _carried_signals(self) -> list[Signal]:
+        """结转批次：建仓日早于今日的未了结信号（周末/节假日由init自然顺延）"""
         today = self._today_str()
         return [
             s
@@ -217,14 +213,10 @@ class AsymStrategy(BaseStrategy):
             # 指标采集：当日bar及ASYM值（窗口内为瞬时值，判定后定格）
             self.indicator_mgr.record_bar(bar, digits=6, asym=self._current_asym())
 
-            # 13:35建仓（回播enabled=False不发单，信号由数据库恢复）；
-            # 信号与cmd一对多：未成交且无进行中指令时后续bar自动重发
-            if self.enabled and bar_time >= ENTRY_BAR:
-                await self._ensure_entry(bar)
-
-            # 14:55到期批次退出（以当日主力bar为时钟，指令打到批次原合约）
-            if self.enabled and bar_time >= EXIT_BAR:
-                await self._ensure_exits(bar)
+            # 14:45换仓：同向零交易，反向/无信号退出结转批次并按需新建当日批次
+            # （回播enabled=False不动作，信号由数据库恢复）
+            if self.enabled and bar_time >= ROLL_BAR:
+                await self._ensure_roll(bar)
         except Exception:
             logger.exception("策略 [{}] on_bar 异常", self.strategy_id)
 
@@ -282,16 +274,34 @@ class AsymStrategy(BaseStrategy):
             f"信号={self._today_signal}"
         )
 
+    async def _ensure_roll(self, bar: BarData) -> None:
+        """14:45换仓（先入场后退出：退出平仓的是昨日批次，入场开仓不干扰平昨认定）"""
+        await self._ensure_entry(bar)
+        await self._ensure_exits(bar)
+
+    def _has_same_side_survivor(self) -> bool:
+        """当前合约上是否有同向结转批次存活（有则今日无需新建）"""
+        today = self._today_str()
+        return any(
+            s.entry_date < today
+            and s.symbol == self.symbol
+            and not s.exit_date
+            and s.side == self._today_signal
+            for s in self.signals
+        )
+
     async def _ensure_entry(self, bar: BarData) -> None:
-        """13:35建仓：创建当日信号并按需（重）发开仓指令"""
+        """14:45换仓入场：需要时创建当日批次并发建仓指令（同向批次存活则不新建）"""
         sig = self._today_signal_record()
         if sig is None:
             if self._today_signal == 0:
                 return
-            if bar.datetime.time() > ENTRY_BAR:
+            if self._has_same_side_survivor():
+                return
+            if bar.datetime.time() > ROLL_BAR:
                 logger.warning(
-                    f"策略 [{self.strategy_id}] 迟到建仓(bar={bar.datetime.time()})，"
-                    f"成交价将偏离13:35基准"
+                    f"策略 [{self.strategy_id}] 迟到换仓(bar={bar.datetime.time()})，"
+                    f"成交价将偏离14:45基准"
                 )
             sig = Signal(
                 signal_id=self._new_signal_id(self._today_str()),
@@ -322,11 +332,23 @@ class AsymStrategy(BaseStrategy):
         await self.send_order_cmds(cmds)
         logger.info(f"策略 [{self.strategy_id}] 发出建仓指令: {sig.signal_id} {remaining}手")
 
+    def _roll_exit_reason(self, sig: Signal) -> str:
+        """换仓退出原因（方向反转/无信号/换月迁移）"""
+        parts = []
+        if sig.side != self._today_signal:
+            parts.append("无信号" if self._today_signal == 0 else "方向反转")
+        if sig.symbol != self.symbol:
+            parts.append("换月迁移")
+        return f"批次{sig.entry_date}退出({'+'.join(parts)})"
+
     async def _ensure_exits(self, bar: BarData) -> None:
-        """14:55退出到期信号（各信号在原入场合约退出，未成交后续bar重发）"""
+        """14:45换仓退出：同向批次继续持有，反向/无信号/换月迁移批次退出（原合约，未成交后续bar重发）"""
         today = self._today_str()
         quotes = self.trading_engine.quotes if self.trading_engine else {}
-        for sig in self._due_signals():
+        for sig in self._carried_signals():
+            if sig.side == self._today_signal and sig.symbol == self.symbol and not sig.exit_date:
+                # 同向批次存活：不退出（今日零交易）
+                continue
             remaining = self._exit_remaining(sig)
             if remaining <= 0:
                 if not sig.exit_date:
@@ -354,14 +376,11 @@ class AsymStrategy(BaseStrategy):
                 sig.exit_date = today
                 sig.exit_time = bar.datetime.time()
                 sig.exit_price = exit_price
-                reason = f"批次{sig.entry_date}到期"
-                if sig.symbol != self.symbol:
-                    reason += f"(旧合约{sig.symbol})"
-                sig.exit_reason = reason
+                sig.exit_reason = self._roll_exit_reason(sig)
                 self.indicator_mgr.record_event(
-                    bar.datetime.strftime("%H:%M"), "EXIT", sig.side, exit_price, reason
+                    bar.datetime.strftime("%H:%M"), "EXIT", sig.side, exit_price, sig.exit_reason
                 )
-                logger.info(f"策略 [{self.strategy_id}] 信号到期退出: {sig}")
+                logger.info(f"策略 [{self.strategy_id}] 信号换仓退出: {sig}")
             cmds = self._build_exit_cmds(sig, remaining)
             await self._save_signals()
             await self.send_order_cmds(cmds)
@@ -373,7 +392,7 @@ class AsymStrategy(BaseStrategy):
         logger.warning(
             f"策略 [{self.strategy_id}] 换月 {old_symbol} -> {self.symbol}，"
             f"当日早盘数据已清空，如需当日信号请回播新主力行情；"
-            f"存量信号仍在原入场合约到期退出"
+            f"老合约存量批次将于14:45换仓时强制迁移至新合约"
         )
 
     def clear_signal(self) -> None:

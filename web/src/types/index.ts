@@ -707,8 +707,7 @@ export interface StrategyIndicators {
     asym_short_thr?: number
     morning_start?: string
     morning_end?: string
-    entry_time?: string
-    exit_time?: string
+    roll_time?: string
   }
   bars: IndicatorBar[]
   hv: HvDecision | null

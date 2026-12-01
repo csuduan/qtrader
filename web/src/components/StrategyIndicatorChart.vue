@@ -39,7 +39,7 @@
           <el-tag v-else-if="data.summary.signal === -1" type="primary" size="small">做空</el-tag>
           <el-tag v-else type="info" size="small">无新仓</el-tag>
         </el-descriptions-item>
-        <el-descriptions-item label="13:35建仓/14:55退出">
+        <el-descriptions-item label="14:45换仓">
           {{ fmtEventTime('ENTRY') }} / {{ fmtEventTime('EXIT') }}
         </el-descriptions-item>
         <el-descriptions-item v-if="data.summary.reason" label="判定依据" :span="isMobile ? 2 : 5">
@@ -441,20 +441,12 @@ function buildAsymOption(d: StrategyIndicators): echarts.EChartsOption {
       })
     }
   }
-  const entryX = nearestTime(times, d.params.entry_time)
-  const exitX = nearestTime(times, d.params.exit_time)
-  if (entryX) {
+  const rollX = nearestTime(times, d.params.roll_time)
+  if (rollX) {
     markLines.push({
-      xAxis: entryX,
+      xAxis: rollX,
       lineStyle: { color: '#409eff', type: 'dashed' },
-      label: { formatter: '建仓', fontSize: 10 },
-    })
-  }
-  if (exitX) {
-    markLines.push({
-      xAxis: exitX,
-      lineStyle: { color: '#909399', type: 'dashed' },
-      label: { formatter: '退出', fontSize: 10 },
+      label: { formatter: '换仓', fontSize: 10 },
     })
   }
 
