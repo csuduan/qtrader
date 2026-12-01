@@ -114,7 +114,6 @@ class Signal(BaseModel):
     exit_reason: str = ""  # 平仓原因
     exit_fill_price: float = 0.0  # 平仓实际成交均价
     exit_filled_volume: int = 0  # 平仓累计成交手数
-    virtual: bool = False  # 回播重建的虚拟信号（实盘行情到达转实盘前不落库、不驱动交易）
 
     @computed_field  # type: ignore[prop-decorator]
     @property
@@ -192,6 +191,8 @@ class BaseStrategy:
 
         # 信号列表（一个策略可有多条信号，如ASYM批次叠仓）
         self.signals: list[Signal] = []
+        # 已落库信号ID（首次触发order_cmd或从DB恢复的信号才入库，其余为内存推演态）
+        self._persisted_signal_ids: set[str] = set()
 
         # 暂停状态
         self.opening_paused: bool = False
@@ -414,6 +415,8 @@ class BaseStrategy:
                     value = time.fromisoformat(value) if value else None
                 setattr(sig, key, value)
 
+        # 手工维护的信号视为实盘信号，登记落库
+        self._persisted_signal_ids.add(sig.signal_id)
         self._save_signals_bg()
         logger.info(f"策略 [{self.strategy_id}] 信号已更新: side={sig.side}")
 
@@ -443,6 +446,7 @@ class BaseStrategy:
         if self.signal:
             logger.info(f"策略 [{self.strategy_id}] 信号已清除 (原信号: {self.signal})")
             self.signal = None
+            self._persisted_signal_ids.clear()
             self._delete_signals_bg()
         else:
             logger.debug(f"策略 [{self.strategy_id}] 无信号需要清除")
@@ -577,8 +581,8 @@ class BaseStrategy:
 
     @staticmethod
     def _signal_values(sig: Signal) -> dict[str, Any]:
-        """Signal → signals表字段值（side/status为派生字段、virtual为内存态，均不落库）"""
-        return sig.model_dump(exclude={"side", "status", "virtual"})
+        """Signal → signals表字段值（side/status为派生字段，不落库）"""
+        return sig.model_dump(exclude={"side", "status"})
 
     def _signal_from_dict(self, d: dict[str, Any]) -> Signal:
         """旧版KV信号反序列化（子类可重写兼容历史格式）"""
@@ -604,6 +608,7 @@ class BaseStrategy:
     async def _load_signals(self) -> None:
         """从signals表恢复信号；表空时回退旧版KV并迁移"""
         self.signals = []
+        self._persisted_signal_ids = set()
         account_id = self._account_id()
         if not account_id:
             return
@@ -622,8 +627,11 @@ class BaseStrategy:
             migrated = not self.signals and bool(legacy)
             if migrated:
                 self.signals = legacy
+                self._persisted_signal_ids.update(s.signal_id for s in legacy)
                 await self._save_signals()
                 logger.info(f"策略 [{self.strategy_id}] 信号已从KV迁移至signals表")
+            else:
+                self._persisted_signal_ids.update(s.signal_id for s in self.signals)
             if self.signals:
                 open_count = sum(1 for s in self.signals if not s.is_exit_done())
                 logger.info(
@@ -633,7 +641,7 @@ class BaseStrategy:
             logger.exception("策略 [{}] 加载信号失败", self.strategy_id)
 
     async def _save_signals(self) -> None:
-        """持久化信号到signals表（按signal_id更新或插入；虚拟信号不落库）"""
+        """持久化信号到signals表（按signal_id更新或插入；未触发过报单的推演信号不落库）"""
         account_id = self._account_id()
         if not account_id:
             return
@@ -642,8 +650,8 @@ class BaseStrategy:
                 rows = await fetch_all(session, self._signal_stmt(account_id))
                 existing = {r.signal_id: r for r in rows}
                 for sig in self.signals:
-                    if sig.virtual:
-                        # 回播重建的虚拟信号，转实盘（virtual=False）后才持久化
+                    if sig.signal_id not in self._persisted_signal_ids:
+                        # 未触发过order_cmd的推演信号（回播重建等）不落库
                         continue
                     values = self._signal_values(sig)
                     row = existing.get(sig.signal_id)
@@ -1032,6 +1040,18 @@ class BaseStrategy:
                 logger.error(f"策略 [{self.strategy_id}] 的 strategy_manager 未初始化")
                 return
             await self.strategy_manager.send_order_cmd(self.strategy_id, cmd)
+            self._persist_signal_on_cmd(cmd.signal_id)
+
+    def _persist_signal_on_cmd(self, signal_id: str) -> None:
+        """信号首次触发order_cmd：登记落库并持久化（只有触发过报单的信号才入库，
+        回播推演出但零发单的信号不落库，重启后由回播重新推演）"""
+        if not signal_id or signal_id in self._persisted_signal_ids:
+            return
+        if not any(s.signal_id == signal_id for s in self.signals):
+            return
+        self._persisted_signal_ids.add(signal_id)
+        logger.info(f"策略 [{self.strategy_id}] 信号触发报单落库: {signal_id}")
+        self._save_signals_bg()
 
     async def _cancel_pending_cmds(self) -> None:
         """取消所有进行中的指令"""

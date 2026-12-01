@@ -305,7 +305,6 @@ class AsymStrategy(BaseStrategy):
                 ),
             )
             self.signals.append(sig)
-            await self._save_signals()
             self.indicator_mgr.record_event(
                 bar.datetime.strftime("%H:%M"),
                 "ENTRY",

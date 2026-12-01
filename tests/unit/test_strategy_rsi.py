@@ -9,11 +9,12 @@ import asyncio
 import math
 from collections import deque
 from datetime import datetime, time, timedelta
-from unittest.mock import MagicMock
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
-from qtrader.models.object import BarData, Exchange, TickData
+from qtrader.models.object import BarData, Direction, Offset
+from qtrader.trader.order_cmd import OrderCmd
 from qtrader.trader.strategy.base_strategy import Signal
 from qtrader.trader.strategy.strategy_rsi import (
     RsiParam,
@@ -428,8 +429,8 @@ def feed_first_15_min(
 
 
 @pytest.mark.unit
-class TestVirtualSignals:
-    """回播虚拟信号：enabled=False（回播）产生的信号不落库，实盘行情到达转正"""
+class TestSignalPersistence:
+    """信号落库规则：新建信号仅内存态，首次触发order_cmd时登记落库"""
 
     @staticmethod
     def _feed_signal(strategy: RsiStrategy) -> None:
@@ -438,70 +439,72 @@ class TestVirtualSignals:
         closes = [4705.0 + i for i in range(14)] + [4720.0]
         feed_first_15_min(strategy, 4710.0, closes)
 
-    def test_replay_signal_is_virtual(self, hv_strategy: RsiStrategy) -> None:
-        """回播（enabled=False，replay_strategy直接调on_bar）产生的信号标记virtual"""
+    def test_replay_signal_not_persisted(self, hv_strategy: RsiStrategy) -> None:
+        """回播（enabled=False，replay_strategy直接调on_bar）产生的信号不登记落库"""
         hv_strategy.enabled = False
         self._feed_signal(hv_strategy)
 
         assert hv_strategy.signal is not None
-        assert hv_strategy.signal.virtual is True
+        assert hv_strategy.signal.signal_id not in hv_strategy._persisted_signal_ids
 
-    def test_live_signal_not_virtual(self, hv_strategy: RsiStrategy) -> None:
-        """实盘（enabled=True）产生的信号非virtual"""
-        self._feed_signal(hv_strategy)
-
-        assert hv_strategy.signal is not None
-        assert hv_strategy.signal.virtual is False
-
-    def test_promote_on_live_bar(self, hv_strategy: RsiStrategy, monkeypatch) -> None:
-        """实盘bar到达：虚拟信号转正并落库"""
-        hv_strategy.enabled = False
-        self._feed_signal(hv_strategy)
+    def test_creation_does_not_save(self, hv_strategy: RsiStrategy, monkeypatch) -> None:
+        """信号创建不触发落库（只有触发过order_cmd的信号才落库）"""
         saved = []
         monkeypatch.setattr(hv_strategy, "_save_signals_bg", lambda: saved.append(1))
 
-        hv_strategy.enabled = True
-        feed_hv_bar(hv_strategy, HV_TRADING_DAY.replace(hour=9, minute=46), 4721.0, 4721.0)
+        self._feed_signal(hv_strategy)
 
-        assert hv_strategy.signal is not None and hv_strategy.signal.virtual is False
-        assert saved
+        assert hv_strategy.signal is not None
+        assert not saved
 
-    def test_promote_on_live_tick_before_execute(
+    def test_persist_on_order_cmd_dispatch(
         self, hv_strategy: RsiStrategy, monkeypatch
     ) -> None:
-        """实盘tick到达：先转正落库，再执行信号引擎（引擎看到的已是实盘信号）"""
-        hv_strategy.enabled = False
+        """首次发出带signal_id的指令：信号登记落库"""
         self._feed_signal(hv_strategy)
+        assert hv_strategy.signal is not None
         saved = []
         monkeypatch.setattr(hv_strategy, "_save_signals_bg", lambda: saved.append(1))
-        executed = []
+        hv_strategy.strategy_manager = AsyncMock()
 
-        async def _exec() -> None:
-            assert hv_strategy.signal is not None
-            executed.append(hv_strategy.signal.virtual)
-
-        monkeypatch.setattr(hv_strategy, "execute_signals", _exec)
-
-        hv_strategy.enabled = True
-        tick = TickData(
-            symbol="IM2612",
-            exchange=Exchange.CFFEX,
-            datetime=HV_TRADING_DAY.replace(hour=9, minute=45, second=30),
-            last_price=4720.0,
+        cmd = OrderCmd(
+            symbol=hv_strategy.symbol,
+            direction=Direction.BUY,
+            offset=Offset.OPEN,
+            volume=1,
+            signal_id=hv_strategy.signal.signal_id,
         )
-        asyncio.run(hv_strategy.on_tick(tick))
+        asyncio.run(hv_strategy.send_order_cmds([cmd]))
 
+        assert hv_strategy.signal.signal_id in hv_strategy._persisted_signal_ids
         assert saved
-        assert executed == [False]
 
-    def test_promote_idempotent(self, hv_strategy: RsiStrategy, monkeypatch) -> None:
-        """无虚拟信号时转正为空操作，不触发落库"""
+    def test_persist_idempotent(self, hv_strategy: RsiStrategy, monkeypatch) -> None:
+        """已落库信号再次发单不重复落库；无signal_id的指令不触发落库"""
+        self._feed_signal(hv_strategy)
+        assert hv_strategy.signal is not None
         saved = []
         monkeypatch.setattr(hv_strategy, "_save_signals_bg", lambda: saved.append(1))
+        hv_strategy.strategy_manager = AsyncMock()
 
-        hv_strategy._promote_virtual_signals()
+        cmd = OrderCmd(
+            symbol=hv_strategy.symbol,
+            direction=Direction.BUY,
+            offset=Offset.OPEN,
+            volume=1,
+            signal_id=hv_strategy.signal.signal_id,
+        )
+        asyncio.run(hv_strategy.send_order_cmds([cmd]))
+        asyncio.run(hv_strategy.send_order_cmds([cmd]))
+        cmd_no_sig = OrderCmd(
+            symbol=hv_strategy.symbol,
+            direction=Direction.BUY,
+            offset=Offset.OPEN,
+            volume=1,
+        )
+        asyncio.run(hv_strategy.send_order_cmds([cmd_no_sig]))
 
-        assert not saved
+        assert len(saved) == 1
 
 
 @pytest.mark.unit
