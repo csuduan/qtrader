@@ -6,6 +6,7 @@
 import asyncio
 import json
 from datetime import datetime, time, timedelta
+from enum import Enum
 from typing import TYPE_CHECKING, Any, cast
 
 from pydantic import BaseModel, Field, computed_field
@@ -91,6 +92,15 @@ class BaseParam(BaseModel):
         return definitions
 
 
+class SignalStatus(str, Enum):
+    """信号执行状态（派生自成交事实，不存储）"""
+
+    ENTERING = "入场中"  # 建仓未成交完，建仓指令执行/重试中
+    HOLDING = "持仓中"  # 建仓完成，等待退出触发
+    EXITING = "退出中"  # 已触发退出，退出指令执行/重试中
+    FINISHED = "已结束"  # 退出完成（或无建仓成交作废），不再发单
+
+
 class Signal(BaseModel):
     """
     策略信号（统一模型）
@@ -128,8 +138,8 @@ class Signal(BaseModel):
 
     @computed_field  # type: ignore[prop-decorator]
     @property
-    def status(self) -> str:
-        """执行状态（派生自成交事实，不存储）: 入场中/持仓中/退出中/已结束"""
+    def status(self) -> SignalStatus:
+        """执行状态（派生自成交事实，不存储）"""
         vol = abs(self.entry_volume)
         if self.exit_date:
             # 该退的都退了（含无建仓成交的作废信号）即结束
@@ -137,11 +147,11 @@ class Signal(BaseModel):
                 self.exit_filled_volume >= vol
                 or self.exit_filled_volume >= self.entry_filled_volume
             ):
-                return "已结束"
-            return "退出中"
+                return SignalStatus.FINISHED
+            return SignalStatus.EXITING
         if self.entry_filled_volume < vol:
-            return "入场中"
-        return "持仓中"
+            return SignalStatus.ENTERING
+        return SignalStatus.HOLDING
 
     def is_entry_done(self) -> bool:
         """建仓是否已全部成交"""

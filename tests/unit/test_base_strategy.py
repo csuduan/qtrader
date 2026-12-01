@@ -31,7 +31,7 @@ from qtrader.models.object import (
     TradeData,
 )
 from qtrader.trader.order_cmd import OrderCmd
-from qtrader.trader.strategy.base_strategy import BaseParam, BaseStrategy, Signal
+from qtrader.trader.strategy.base_strategy import BaseParam, BaseStrategy, Signal, SignalStatus
 from qtrader.utils.config_loader import StrategyConfig
 
 # ==================== Fixtures ====================
@@ -436,20 +436,23 @@ class TestBaseStrategyUpdateSignal:
     def test_signal_status_derivation(self, strategy: BaseStrategy):
         """执行状态派生：入场中/持仓中/退出中/已结束（含无建仓成交的作废信号）"""
         sig = Signal(entry_volume=1)
-        assert sig.status == "入场中"
+        assert sig.status == SignalStatus.ENTERING
 
         sig.entry_filled_volume = 1
-        assert sig.status == "持仓中"
+        assert sig.status == SignalStatus.HOLDING
 
         sig.exit_date = "2026-11-30"
-        assert sig.status == "退出中"
+        assert sig.status == SignalStatus.EXITING
 
         sig.exit_filled_volume = 1
-        assert sig.status == "已结束"
+        assert sig.status == SignalStatus.FINISHED
 
         # 无建仓成交即触发退出（作废信号）直接已结束
         voided = Signal(entry_volume=1, exit_date="2026-11-30")
-        assert voided.status == "已结束"
+        assert voided.status == SignalStatus.FINISHED
+
+        # 序列化为中文字符串（前端展示契约）
+        assert sig.model_dump()["status"] == "已结束"
 
     def test_exit_filled_requires_exit_date(self, strategy: BaseStrategy):
         """退出成交手数以退出日期为前提，缺日期拒绝更新"""
@@ -463,9 +466,9 @@ class TestBaseStrategyUpdateSignal:
         strategy.update_signal(
             {"signal_id": "s1", "exit_date": "2026-11-30", "exit_filled_volume": 1}
         )
-        assert strategy.signals[0].status == "已结束"
+        assert strategy.signals[0].status == SignalStatus.FINISHED
         strategy.update_signal({"signal_id": "s1", "exit_date": "", "exit_filled_volume": 0})
-        assert strategy.signals[0].status == "持仓中"
+        assert strategy.signals[0].status == SignalStatus.HOLDING
 
     def test_add_signal_validation_rollback(self, strategy: BaseStrategy):
         """添加信号校验失败时回滚，不留孤儿信号"""
