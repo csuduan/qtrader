@@ -640,6 +640,51 @@ class TestDirectClose:
         # 退出改反向开仓锁仓，不平仓
         assert (cmds[0].direction, cmds[0].offset) == (Direction.SELL, Offset.OPEN)
 
+    def test_collision_pair_consumed_next_flip(self, strategy: AsymStrategy):
+        """撞车日锁仓产生的锁对子，下次换仓由入场激活消耗，持仓不膨胀"""
+        from qtrader.models.object import PositionData
+
+        start_day(strategy, DAY1)
+        feed_long_morning(strategy, DAY1)
+        feed_roll_bar(strategy, DAY1)
+        fill(strategy, sent_cmds(strategy)[0], 6000.0)
+
+        # DAY2 翻空且账户有当日多仓（RSI开仓）：入场开仓 + 退出锁仓 → 多1空2
+        strategy.trading_engine.get_position = MagicMock(
+            return_value=PositionData(
+                symbol="IC2612", exchange=Exchange.CFFEX, pos_long_yd=1, pos_long_td=1
+            )
+        )
+        start_day(strategy, DAY2)
+        clear_cmds(strategy)
+        feed_short_morning(strategy, DAY2)
+        feed_roll_bar(strategy, DAY2)
+        cmds = sent_cmds(strategy)
+        assert [(c.offset, c.direction) for c in cmds] == [
+            (Offset.OPEN, Direction.SELL),  # 激活被今仓闸门跳过，直接开空
+            (Offset.OPEN, Direction.SELL),  # 退出锁仓（平今规避）
+        ]
+        for cmd in cmds:
+            fill(strategy, cmd, 6010.0)
+        p = strategy.get_position("IC2612")
+        assert (p.pos_long, p.pos_short) == (1, 2)  # 锁对子 + 空批
+
+        # DAY3 翻多且今仓清零：入场平空腿激活消耗锁对子 + 退出平昨空 → 纯多1
+        strategy.trading_engine.get_position = MagicMock(return_value=None)
+        start_day(strategy, DAY3)
+        clear_cmds(strategy)
+        feed_long_morning(strategy, DAY3)
+        feed_roll_bar(strategy, DAY3)
+        cmds = sent_cmds(strategy)
+        assert [(c.offset, c.direction) for c in cmds] == [
+            (Offset.CLOSE, Direction.BUY),  # 入场激活：平锁对子空腿
+            (Offset.CLOSE, Direction.BUY),  # 退出：平昨空批
+        ]
+        for cmd in cmds:
+            fill(strategy, cmd, 6020.0)
+        p = strategy.get_position("IC2612")
+        assert (p.pos_long, p.pos_short) == (1, 0)  # 纯多，无锁对子残留
+
     def test_flip_again_restores_long(self, strategy: AsymStrategy):
         """连续两次反向换仓：多→空→多，每次换仓后均为纯方向持仓"""
         start_day(strategy, DAY1)
