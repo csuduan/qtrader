@@ -103,7 +103,7 @@ class TestAvailableAccounts:
         config_dir.mkdir()
         for name in ["account-DQ.yaml", "account-NEW.yaml", "account-sample.yaml"]:
             (config_dir / name).touch()
-        loader.config_dir = config_dir
+        loader.accounts_dir.return_value = config_dir
 
         with patch("qtrader.manager.manager.get_config_loader", return_value=loader):
             assert manager.get_available_accounts() == ["NEW"]

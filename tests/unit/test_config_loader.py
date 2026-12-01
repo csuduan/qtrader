@@ -633,6 +633,38 @@ class TestConfigLoader:
         with pytest.raises(FileNotFoundError, match="账户配置文件不存在"):
             loader._load_account_config("nonexistent")
 
+    def test_accounts_dir_default_is_config_dir(self, temp_config_dir, sample_account_yaml):
+        """paths.accounts未配置时，账户目录回退到config_dir"""
+        account_file = temp_config_dir / "account-test_account_001.yaml"
+        with open(account_file, "w", encoding="utf-8") as f:
+            yaml.dump(sample_account_yaml, f)
+
+        loader = ConfigLoader(config_dir=str(temp_config_dir))
+        assert loader.accounts_dir() == temp_config_dir
+        assert loader._load_account_config("test_account_001").account_id == "test_account_001"
+
+    def test_accounts_dir_default_without_config_yaml(self, temp_config_dir):
+        """config.yaml缺失时，accounts_dir()回退到config_dir而不报错"""
+        loader = ConfigLoader(config_dir=str(temp_config_dir))
+        assert loader.accounts_dir() == temp_config_dir
+
+    def test_accounts_dir_from_paths_config(
+        self, temp_config_dir, tmp_path, sample_config_yaml, sample_account_yaml
+    ):
+        """paths.accounts配置后，从指定目录加载账户配置"""
+        accounts_dir = tmp_path / "accounts"
+        accounts_dir.mkdir()
+        sample_config_yaml["paths"] = {"accounts": str(accounts_dir)}
+        with open(temp_config_dir / "config.yaml", "w", encoding="utf-8") as f:
+            yaml.dump(sample_config_yaml, f)
+        with open(accounts_dir / "account-test_account_001.yaml", "w", encoding="utf-8") as f:
+            yaml.dump(sample_account_yaml, f)
+
+        loader = ConfigLoader(config_dir=str(temp_config_dir))
+        assert loader.accounts_dir() == accounts_dir
+        config = loader._load_account_config("test_account_001")
+        assert config.account_id == "test_account_001"
+
 
 class TestUpdateAccountConfigField:
     """update_account_config_field 字段持久化测试"""

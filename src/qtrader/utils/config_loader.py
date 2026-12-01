@@ -79,6 +79,8 @@ class PathsConfig(BaseModel):
     export: str = "./data/export"
     params: str = "./data/params"
     strategy: str = "./data/strategy"
+    # 账户配置文件（account-{ID}.yaml）目录，默认与config.yaml同目录
+    accounts: str | None = None
 
 
 class JobConfig(BaseModel):
@@ -456,6 +458,19 @@ class ConfigLoader:
 
         return app_config
 
+    def accounts_dir(self) -> Path:
+        """
+        账户配置文件目录（paths.accounts，未配置或config.yaml缺失时回退到config_dir）
+
+        Returns:
+            账户配置文件目录
+        """
+        try:
+            accounts = self._load_app_config().paths.accounts
+        except FileNotFoundError:
+            accounts = None
+        return Path(accounts) if accounts else self.config_dir
+
     def _load_account_config(self, account_id: str) -> AccountConfig:
         """
         加载指定账户的配置文件 (account-{ACCOUNT_ID}.yaml)
@@ -466,7 +481,7 @@ class ConfigLoader:
         Returns:
             AccountFullConfig: 账户配置对象
         """
-        config_path = self.config_dir / f"account-{account_id}.yaml"
+        config_path = self.accounts_dir() / f"account-{account_id}.yaml"
         if not config_path.exists():
             raise FileNotFoundError(f"账户配置文件不存在: {config_path}")
 
@@ -487,7 +502,7 @@ class ConfigLoader:
         """
         import re
 
-        config_path = self.config_dir / f"account-{account_id}.yaml"
+        config_path = self.accounts_dir() / f"account-{account_id}.yaml"
         text = config_path.read_text(encoding="utf-8") if config_path.exists() else ""
 
         value_text = str(value).lower() if isinstance(value, bool) else str(value)

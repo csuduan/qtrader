@@ -29,9 +29,9 @@ def build_manager() -> TradingManager:
 
 
 def make_loader_mock(config_dir: Path, app_account_ids: list[str]) -> MagicMock:
-    """构造模拟 ConfigLoader：config_dir 可 glob，_load_app_config 返回 account_ids"""
+    """构造模拟 ConfigLoader：accounts_dir 可 glob，_load_app_config 返回 account_ids"""
     loader = MagicMock()
-    loader.config_dir = config_dir
+    loader.accounts_dir.return_value = config_dir
     app_config = AppConfig(account_ids=app_account_ids)
     loader._load_app_config.return_value = app_config
     loader.update_account_ids = MagicMock()

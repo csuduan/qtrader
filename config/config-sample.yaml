@@ -10,6 +10,7 @@ paths:
   params: "/opt/data/qtrader/params"
   export: "/opt/data/qtrader/export"
   strategy: "/opt/data/qtrader/strategy"  # 策略缓存目录（按账户分子目录，每策略一个JSON）
+  # accounts: "/opt/data/qtrader/accounts"  # 账户配置文件目录（account-{ID}.yaml），默认与config.yaml同目录
 
 # 全局告警配置
 alert:

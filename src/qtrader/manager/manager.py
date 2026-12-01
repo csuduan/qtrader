@@ -134,7 +134,7 @@ class TradingManager:
         loader = get_config_loader()
         existing = set(self.account_configs_map.keys())
         available: list[str] = []
-        for f in sorted(loader.config_dir.glob("account-*.yaml")):
+        for f in sorted(loader.accounts_dir().glob("account-*.yaml")):
             account_id = f.stem[len("account-") :]
             if not account_id or account_id == "sample":
                 continue
