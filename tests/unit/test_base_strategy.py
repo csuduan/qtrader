@@ -647,9 +647,15 @@ class TestBaseStrategyExecuteSignals:
 
     @pytest.mark.asyncio
     async def test_execute_signals_exit_lock(self, strategy: BaseStrategy):
-        """测试已退出信号（锁仓模式）：反向开仓代替平仓"""
+        """测试已退出信号（锁仓模式+中金所+账户当日有今仓）：反向开仓代替平仓"""
         await strategy.init(datetime.now())
         strategy.param.lock_position = True
+        strategy.trading_engine.get_contract.return_value = ContractData(
+            symbol="IM2612", exchange=Exchange.CFFEX, name="中证1000", multiple=200, pricetick=0.2
+        )
+        strategy.trading_engine.get_position.return_value = PositionData(
+            symbol="IM2612", exchange=Exchange.CFFEX, pos_long_td=1
+        )
         strategy.signal = Signal(
             signal_id="s1", entry_volume=1, entry_filled_volume=1, exit_date="2026-11-30"
         )
@@ -708,6 +714,97 @@ class TestBaseStrategyExecuteSignals:
         order_cmd = strategy.strategy_manager.send_order_cmd.call_args[0][1]
         assert order_cmd.offset == Offset.CLOSE
         assert order_cmd.volume == 2
+
+
+# ==================== TestDynamicCloseDecision ====================
+
+
+class TestDynamicCloseDecision:
+    """锁仓模式平仓动态决策：仅中金所且账户当日同向今仓>0才锁仓，否则直接平平昨"""
+
+    @staticmethod
+    def _use_cffex(strategy: BaseStrategy) -> None:
+        strategy.param.lock_position = True
+        strategy.trading_engine.get_contract.return_value = ContractData(
+            symbol="IM2612", exchange=Exchange.CFFEX, name="中证1000", multiple=200, pricetick=0.2
+        )
+
+    @pytest.mark.asyncio
+    async def test_exit_closes_when_no_td_position(self, strategy: BaseStrategy):
+        """中金所但账户无当日今仓：直接平仓（平昨），不锁仓"""
+        await strategy.init(datetime.now())
+        self._use_cffex(strategy)
+        strategy.trading_engine.get_position.return_value = None
+        sig = Signal(
+            signal_id="s1", symbol="IM2612", entry_volume=1, entry_filled_volume=1,
+            exit_date="2026-11-30",
+        )
+
+        cmds = strategy._build_exit_cmds(sig, 1)
+
+        assert len(cmds) == 1 and cmds[0].offset == Offset.CLOSE
+
+    @pytest.mark.asyncio
+    async def test_exit_closes_on_non_cffex(self, strategy: BaseStrategy):
+        """非中金所（上期所显式CLOSETODAY/先进先出）：锁仓模式也直接平仓"""
+        await strategy.init(datetime.now())
+        strategy.param.lock_position = True  # fixture合约为SHFE
+        sig = Signal(
+            signal_id="s1", symbol="rb2505", entry_volume=1, entry_filled_volume=1,
+            exit_date="2026-11-30",
+        )
+
+        cmds = strategy._build_exit_cmds(sig, 1)
+
+        assert len(cmds) == 1 and cmds[0].offset == Offset.CLOSE
+
+    @pytest.mark.asyncio
+    async def test_exit_locks_when_unverifiable(self, strategy: BaseStrategy):
+        """引擎缺失无法查证今仓：维持锁仓（费安全兜底）"""
+        await strategy.init(datetime.now())
+        strategy.param.lock_position = True
+        strategy.trading_engine = None
+        sig = Signal(
+            signal_id="s1", symbol="IM2612", entry_volume=1, entry_filled_volume=1,
+            exit_date="2026-11-30",
+        )
+
+        cmds = strategy._build_exit_cmds(sig, 1)
+
+        assert len(cmds) == 1 and cmds[0].offset == Offset.OPEN
+
+    @pytest.mark.asyncio
+    async def test_activation_skipped_when_td_exists(self, strategy: BaseStrategy):
+        """入场激活前查到账户当日同向今仓：跳过激活直接开仓规避平今"""
+        await strategy.init(datetime.now())
+        self._use_cffex(strategy)
+        strategy.trading_engine.get_position.return_value = PositionData(
+            symbol="IM2612", exchange=Exchange.CFFEX, pos_short_yd=1, pos_short_td=1
+        )
+        strategy._positions["IM2612"] = PositionData(
+            symbol="IM2612", exchange=Exchange.CFFEX, pos_short_yd=1
+        )
+        sig = Signal(signal_id="s1", symbol="IM2612", entry_volume=1)
+
+        cmds = strategy._build_entry_cmds(sig, 1)
+
+        assert len(cmds) == 1 and cmds[0].offset == Offset.OPEN
+
+    @pytest.mark.asyncio
+    async def test_activation_closes_when_no_td(self, strategy: BaseStrategy):
+        """账户无当日今仓：正常平锁对子反向腿激活"""
+        await strategy.init(datetime.now())
+        self._use_cffex(strategy)
+        strategy.trading_engine.get_position.return_value = None
+        strategy._positions["IM2612"] = PositionData(
+            symbol="IM2612", exchange=Exchange.CFFEX, pos_short_yd=1
+        )
+        sig = Signal(signal_id="s1", symbol="IM2612", entry_volume=1)
+
+        cmds = strategy._build_entry_cmds(sig, 1)
+
+        assert len(cmds) == 1 and cmds[0].offset == Offset.CLOSE
+        assert cmds[0].direction == Direction.BUY
 
 
 # ==================== TestBaseStrategyOnCmdChange ====================

@@ -14,6 +14,7 @@ from sqlalchemy import delete, select
 from qtrader.models.object import (
     BarData,
     Direction,
+    Exchange,
     Offset,
     OrderData,
     PositionData,
@@ -476,27 +477,60 @@ class BaseStrategy:
                 short_used += rem
         return long_used, short_used
 
+    def _account_td_volume(self, symbol: str, closing_long: bool) -> int | None:
+        """
+        账户级当日同方向今仓手数（中金所平今认定依据：平仓时账户存在未匹配的
+        当日开仓即按时间序认定平今，含其他策略/手动单的开仓）
+
+        Args:
+            symbol: 合约代码
+            closing_long: True=将要平多（查今多仓），False=将要平空（查今空仓）
+
+        Returns:
+            今仓手数；非中金所合约返回0（平今为显式CLOSETODAY或先进先出规则，
+            直接平仓即平昨）；引擎/合约信息缺失无法查证时返回None
+        """
+        engine = self.trading_engine
+        if engine is None:
+            return None
+        contract = engine.get_contract(symbol)
+        if contract is None:
+            return None
+        if contract.exchange != Exchange.CFFEX:
+            return 0
+        position = engine.get_position(engine.std_symbol(symbol))
+        if position is None:
+            return 0
+        return int((position.pos_long_td if closing_long else position.pos_short_td) or 0)
+
     def _build_entry_cmds(self, sig: Signal, remaining: int) -> list[OrderCmd]:
         """
         建仓指令：锁仓模式下优先平锁对子反向腿激活（昨仓按普通平仓费），不足再开仓
 
         平空与开多同为BUY、平多与开空同为SELL，仅开平标志不同。
-        建仓在当日首笔交易时点，本策略当日尚无开仓，激活腿按普通平仓费。
-        已知暴露（暂不处理）：若账户其他策略/手动单当日已在同合约同方向开仓，
-        激活平仓会被认定平今；彻底解法为激活前查账户级今仓（pos_td==0才激活）。
+        激活平仓前查账户级今仓：当日同方向今仓>0时激活会被认定平今，
+        跳过激活直接开仓（锁对子留待今仓清零后的入场再消耗）。
         """
         direction = Direction.BUY if sig.side == 1 else Direction.SELL
         close_vol = 0
         if self._lock_enabled():
-            position = self._get_or_create_position(sig.symbol)
-            long_used, short_used = self._active_used(sig.symbol)
-            if sig.side == 1:
-                activatable = max(0, (position.pos_short or 0) - short_used)
+            td = self._account_td_volume(sig.symbol, closing_long=(sig.side == -1))
+            if td is not None and td > 0:
+                logger.info(
+                    f"策略 [{self.strategy_id}] 账户当日今仓{td}手，跳过锁仓激活直接开仓规避平今"
+                )
             else:
-                activatable = max(0, (position.pos_long or 0) - long_used)
-            close_vol = min(remaining, activatable)
-            if close_vol > 0:
-                logger.info(f"策略 [{self.strategy_id}] 锁仓激活: 平反向腿{close_vol}手代替开仓")
+                position = self._get_or_create_position(sig.symbol)
+                long_used, short_used = self._active_used(sig.symbol)
+                if sig.side == 1:
+                    activatable = max(0, (position.pos_short or 0) - short_used)
+                else:
+                    activatable = max(0, (position.pos_long or 0) - long_used)
+                close_vol = min(remaining, activatable)
+                if close_vol > 0:
+                    logger.info(
+                        f"策略 [{self.strategy_id}] 锁仓激活: 平反向腿{close_vol}手代替开仓"
+                    )
         cmds: list[OrderCmd] = []
         if close_vol > 0:
             cmds.append(
@@ -524,18 +558,23 @@ class BaseStrategy:
 
     def _build_exit_cmds(self, sig: Signal, remaining: int) -> list[OrderCmd]:
         """
-        退出指令：锁仓模式一律反向开仓锁仓（开仓永不收平今费，无需判断当日开平额度；
-        锁对子由后续入场激活或清理消耗）；非锁仓模式直接平仓
+        退出指令：非锁仓模式直接平仓；锁仓模式按账户级今仓动态决策——
+        当日同方向今仓为0（含非中金所合约）时直接平仓即平昨，>0时
+        反向开仓锁仓规避平今（锁对子由后续入场激活消耗），
+        无法查证时维持锁仓（费安全兜底）
 
         平多与开空同为SELL、平空与开多同为BUY，仅开平标志不同。
         """
         direction = Direction.SELL if sig.side == 1 else Direction.BUY
         offset = Offset.CLOSE
         if self._lock_enabled():
-            offset = Offset.OPEN
-            logger.info(
-                f"策略 [{self.strategy_id}] 锁仓退出: {sig.signal_id} 反向开仓{remaining}手代替平仓"
-            )
+            td = self._account_td_volume(sig.symbol, closing_long=(sig.side == 1))
+            if td is None or td > 0:
+                offset = Offset.OPEN
+                logger.info(
+                    f"策略 [{self.strategy_id}] 锁仓退出: {sig.signal_id} "
+                    f"反向开仓{remaining}手代替平仓（账户今仓{td}）"
+                )
         return [
             OrderCmd(
                 symbol=sig.symbol,

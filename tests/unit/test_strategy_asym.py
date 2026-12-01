@@ -70,6 +70,9 @@ def strategy(monkeypatch: pytest.MonkeyPatch) -> AsymStrategy:
     engine = MagicMock()
     engine.account_id = "TEST"
     engine.quotes = {}
+    engine.std_symbol = MagicMock(side_effect=lambda s: s)
+    # 账户级持仓默认无（当日今仓为0，退出直接平仓平昨）
+    engine.get_position = MagicMock(return_value=None)
     contract = MagicMock()
     contract.exchange = Exchange.CFFEX
     contract.multiple = 200
@@ -605,13 +608,37 @@ class TestAsymIndicatorCollect:
 
 @pytest.mark.unit
 class TestDirectClose:
-    """直接平仓（换仓制lock_position强制关闭）：退出平昨、无锁对子残留"""
+    """退出动态开平（lock_position强制开启+账户今仓检查）：今仓0直接平平昨，今仓>0锁仓免平今"""
 
-    def test_lock_position_forced_off(self, strategy: AsymStrategy):
-        """即使配置lock_position=true也被init强制关闭"""
-        strategy.config.params["lock_position"] = True
+    def test_lock_position_forced_on(self, strategy: AsymStrategy):
+        """即使配置lock_position=false也被init强制开启（动态平今规避）"""
+        strategy.config.params["lock_position"] = False
         start_day(strategy, DAY1)
-        assert strategy.param.lock_position is False
+        assert strategy.param.lock_position is True
+
+    def test_exit_locks_when_account_has_td_position(self, strategy: AsymStrategy):
+        """账户当日已有同向今仓（如RSI开过仓）：退出改锁仓规避平今"""
+        from qtrader.models.object import PositionData
+
+        start_day(strategy, DAY1)
+        feed_long_morning(strategy, DAY1)
+        feed_roll_bar(strategy, DAY1)
+        fill(strategy, sent_cmds(strategy)[0], 6000.0)
+
+        # 次日换仓时账户存在当日多仓1手（其他策略开仓）→ 平多会撞平今
+        strategy.trading_engine.get_position = MagicMock(
+            return_value=PositionData(
+                symbol="IC2612", exchange=Exchange.CFFEX, pos_long=2, pos_long_td=1
+            )
+        )
+        start_day(strategy, DAY2)
+        clear_cmds(strategy)
+        feed_flat_morning(strategy, DAY2)
+        feed_roll_bar(strategy, DAY2)
+        cmds = sent_cmds(strategy)
+        assert len(cmds) == 1
+        # 退出改反向开仓锁仓，不平仓
+        assert (cmds[0].direction, cmds[0].offset) == (Direction.SELL, Offset.OPEN)
 
     def test_flip_again_restores_long(self, strategy: AsymStrategy):
         """连续两次反向换仓：多→空→多，每次换仓后均为纯方向持仓"""

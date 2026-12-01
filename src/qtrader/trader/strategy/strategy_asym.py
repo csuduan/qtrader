@@ -14,12 +14,11 @@ IM：ASYM > +0.006 做多，ASYM < -0.008 做空；
 换月后老合约上的存量批次于次日14:45强制迁移（平旧开新同向批次）。
 同一合约同向批次叠仓、反向批次按净额抵消，由分合约持仓自然体现。
 
-退出平仓（换仓制无需锁仓）：14:45换仓时本策略当日零交易，存量批次均为
-昨仓，退出直接平仓即平昨，不触平今费；反向换仓先开新仓（反向开仓）
-再平旧仓，亦不影响平昨认定。旧日程（13:35建仓+14:55退出）的锁对子
-机制（恒锁退出/入场激活）随之弃用，lock_position强制关闭。
-已知暴露：平仓按账户级时间序认定平今，若同账户其他策略/手动单当日已在
-同合约同方向开仓（如RSI日内），该笔平仓会被认定平今——部署上接受或隔离。
+退出平仓（动态平今规避）：换仓时本策略当日零交易，存量批次均为昨仓，
+退出前查账户级当日同方向今仓——为0（常规情形）直接平仓即平昨；
+>0（同账户RSI/手动单当日已开仓）改反向开仓锁仓免平今，锁对子由
+后续入场激活消耗。仅中金所适用（其他交易所平今为显式CLOSETODAY
+或先进先出规则，引擎自动直接平仓）。
 
 信号即批次：每批对应一条统一 Signal（entry_volume 带符号表达方向），
 信号与报单cmd一对多——建仓/平仓指令失败或未成交时，后续bar自动重发剩余手数，
@@ -130,8 +129,8 @@ class AsymStrategy(BaseStrategy):
             logger.error(f"策略 [{self.strategy_id}] 未配置参数")
             return False
         self.param: AsymParam = AsymParam(**self.config.params)
-        # 换仓制退出恒为平昨直接平仓，无需锁仓（锁对子机制为旧日程所设）
-        self.param.lock_position = False
+        # 平仓动态平今规避（账户有当日同向今仓时锁仓，否则直接平平昨）
+        self.param.lock_position = True
         self.symbol = self.param.symbol
         self.volume = self.param.volume
 
@@ -275,7 +274,7 @@ class AsymStrategy(BaseStrategy):
         )
 
     async def _ensure_roll(self, bar: BarData) -> None:
-        """14:45换仓（先入场后退出：退出平仓的是昨日批次，入场开仓不干扰平昨认定）"""
+        """14:45换仓（先入场后退出：入场恒为开仓，退出按账户今仓动态选开平）"""
         await self._ensure_entry(bar)
         await self._ensure_exits(bar)
 
