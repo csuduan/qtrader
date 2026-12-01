@@ -3,21 +3,19 @@
 使用SQLAlchemy ORM（Mapped/mapped_column 声明风格）定义所有数据表结构
 """
 
-from datetime import date, datetime, time
+from datetime import date, datetime
 from decimal import Decimal
 
 from sqlalchemy import (
     Boolean,
     Date,
     DateTime,
-    Float,
     ForeignKey,
     Index,
     Integer,
     Numeric,
     String,
     Text,
-    Time,
     UniqueConstraint,
     text,
 )
@@ -367,47 +365,6 @@ class SystemParamPo(Base):
 
     def __repr__(self) -> str:
         return f"<SystemParamPo(key={self.param_key}, type={self.param_type}, value={self.param_value})>"
-
-
-class SignalPo(Base):
-    """策略信号表（一条信号 = 一笔目标持仓的一生）"""
-
-    __tablename__ = "signals"
-
-    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
-    account_id: Mapped[str] = mapped_column(String(50), nullable=False, index=True)
-    strategy_id: Mapped[str] = mapped_column(String(100), nullable=False, index=True)
-    signal_id: Mapped[str] = mapped_column(String(150), nullable=False)
-    symbol: Mapped[str] = mapped_column(String(80), nullable=False, default="")
-    entry_date: Mapped[str] = mapped_column(String(10), nullable=False, default="")
-    entry_time: Mapped[time | None] = mapped_column(Time, nullable=True)
-    entry_volume: Mapped[int] = mapped_column(
-        Integer, nullable=False, default=0
-    )  # 带符号: 正多负空
-    entry_price: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
-    entry_reason: Mapped[str] = mapped_column(String(500), nullable=False, default="")
-    entry_fill_price: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
-    entry_filled_volume: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
-    exit_date: Mapped[str] = mapped_column(String(10), nullable=False, default="")
-    exit_time: Mapped[time | None] = mapped_column(Time, nullable=True)
-    exit_price: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
-    exit_reason: Mapped[str] = mapped_column(String(500), nullable=False, default="")
-    exit_fill_price: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
-    exit_filled_volume: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
-    created_at: Mapped[datetime | None] = mapped_column(DateTime, default=datetime.now)
-    updated_at: Mapped[datetime | None] = mapped_column(
-        DateTime, default=datetime.now, onupdate=datetime.now
-    )
-
-    __table_args__ = (
-        UniqueConstraint("account_id", "signal_id", name="uq_signals_account_signal"),
-    )
-
-    def __repr__(self) -> str:
-        return (
-            f"<SignalPo(signal_id={self.signal_id}, symbol={self.symbol}, "
-            f"volume={self.entry_volume})>"
-        )
 
 
 class ContractPo(Base):

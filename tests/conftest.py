@@ -56,9 +56,6 @@ def mock_strategy_config() -> StrategyConfig:
     return StrategyConfig(
         enabled=True,
         type="test_strategy",
-        symbol="SHFE.rb2505",
-        exchange="SHFE",
-        volume=5,
         bar="M1",
         params={
             "symbol": "SHFE.rb2505",

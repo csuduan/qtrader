@@ -177,9 +177,10 @@
               {{ [row.entry_reason, row.exit_reason].filter(Boolean).join(' / ') || '-' }}
             </template>
           </el-table-column>
-          <el-table-column label="操作" :width="isMobile ? 70 : 80">
+          <el-table-column label="操作" :width="isMobile ? 110 : 130">
             <template #default="{ row }">
               <el-button type="primary" :size="isMobile ? 'small' : 'default'" text @click="handleEditSignal(row)">编辑</el-button>
+              <el-button type="danger" :size="isMobile ? 'small' : 'default'" text @click="handleDeleteSignal(row)">删除</el-button>
             </template>
           </el-table-column>
         </el-table>
@@ -438,6 +439,11 @@
           <el-table-column label="开平" :width="isMobile ? 60 : 80">
             <template #default="{ row }">
               <el-tag size="small">{{ getOffsetText(row.offset) }}</el-tag>
+            </template>
+          </el-table-column>
+          <el-table-column prop="remark" label="备注" :width="isMobile ? 120 : 150" show-overflow-tooltip>
+            <template #default="{ row }">
+              {{ row.remark || '-' }}
             </template>
           </el-table-column>
           <el-table-column prop="volume" label="目标手数" :width="isMobile ? 60 : 100" />
@@ -894,6 +900,25 @@ async function handleSaveSignal() {
     ElMessage.error(`保存信号失败: ${error.message}`)
   } finally {
     saveSignalLoading.value = false
+  }
+}
+
+async function handleDeleteSignal(row: any) {
+  try {
+    await ElMessageBox.confirm(
+      `确定删除信号 ${row.signal_id}（${row.side > 0 ? '多' : '空'} ${Math.abs(row.entry_volume || 0)}手）？删除后不可恢复；未了结信号删除后其持仓将失去台账跟踪`,
+      '删除信号',
+      { confirmButtonText: '删除', cancelButtonText: '取消', type: 'warning' }
+    )
+  } catch {
+    return
+  }
+  try {
+    await strategyApi.deleteStrategySignal(strategyId, row.signal_id, store.selectedAccountId || undefined)
+    ElMessage.success('信号已删除')
+    await loadStrategy()
+  } catch (error: any) {
+    ElMessage.error(`删除信号失败: ${error.message}`)
   }
 }
 

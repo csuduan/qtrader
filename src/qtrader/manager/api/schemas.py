@@ -399,6 +399,7 @@ class OrderCmdRes(BaseModel):
     offset: str | None = None
     limit_price: float | None = None
     source: str | None = None
+    remark: str | None = None
     started_at: datetime | None = None
     finished_at: datetime | None = None
     total_orders: int = 0

@@ -78,6 +78,7 @@ class PathsConfig(BaseModel):
     database: str = "./data/db"
     export: str = "./data/export"
     params: str = "./data/params"
+    strategy: str = "./data/strategy"
 
 
 class JobConfig(BaseModel):
@@ -126,16 +127,13 @@ class TradingConfig(BaseModel):
 
 
 class StrategyConfig(BaseModel):
-    """单个策略配置"""
+    """单个策略配置（合约/手数等参数统一放params或params_file，无顶层重复字段）"""
 
     enabled: bool = False
     type: str = "rsi_strategy"  # 策略类型
-    symbol: str = ""
-    exchange: str = ""
-    volume: int = 1
     bar: str = "M1"
     params_file: str | None = None
-    # 其他参数（动态扩展）
+    # 策略参数（symbol/volume等，动态扩展）
     params: dict[str, Any] = Field(default_factory=dict)
 
     class Config:

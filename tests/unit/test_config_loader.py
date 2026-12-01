@@ -266,9 +266,8 @@ class TestConfigLoaderModels:
         config = StrategyConfig(
             enabled=True,
             type="rsi_strategy",
-            symbol="SHFE.rb2505",
             bar="M1",
-            volume=5,
+            params={"symbol": "SHFE.rb2505", "volume": 5},
         )
         assert config.enabled is True
         assert config.type == "rsi_strategy"
@@ -279,12 +278,10 @@ class TestConfigLoaderModels:
         assert config.enabled is False
         assert config.type == "rsi_strategy"
         assert config.bar == "M1"
-        assert config.volume == 1
 
     def test_strategy_config_extra_fields_allowed(self):
         """测试 StrategyConfig 允许额外字段"""
         config = StrategyConfig(
-            symbol="SHFE.rb2505",
             custom_field="custom_value",
         )
         assert config.custom_field == "custom_value"
@@ -292,7 +289,6 @@ class TestConfigLoaderModels:
     def test_strategy_config_params_dict(self):
         """测试 StrategyConfig params 字典"""
         config = StrategyConfig(
-            symbol="SHFE.rb2505",
             params={"custom_param": 100},
         )
         assert config.params == {"custom_param": 100}

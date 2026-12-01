@@ -54,6 +54,7 @@ def make_strategy(strategy_id: str = "rsi_001") -> MagicMock:
     s.get_all_positions.return_value = {"IM2603": make_strat_pos()}
     s.get_position.return_value = make_strat_pos()
     s.get_signal.return_value = {"side": 1}
+    s.signal_net_volume.return_value = 2
     s.get_trading_status.return_value = "RUNNING"
     s.send_order_cmds = AsyncMock()
     return s
@@ -142,6 +143,7 @@ class TestListStrategies:
         assert item["strategy_id"] == "rsi_001"
         assert item["symbol"] == "IM2603"
         assert item["pos_long"] == 2
+        assert item["signal_pos_net"] == 2
         # 基础/扩展参数拆分
         keys_base = [p["key"] for p in item["base_params"]]
         keys_ext = [p["key"] for p in item["ext_params"]]
@@ -205,7 +207,22 @@ class TestReplayAllStrategies:
 
         assert result["success"] is True
         assert result["replayed_count"] == 1
+        assert result["skipped_count"] == 0
         mock_trader.strategy_manager.replay_all_strategies.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_skipped_count_passed_through(self, mock_trader, handler):
+        """停用策略的跳过数透传给前端提示"""
+        with_strategy(mock_trader, make_strategy())
+        mock_trader.strategy_manager.replay_all_strategies = AsyncMock(
+            return_value={"success": True, "replayed_count": 1, "skipped_count": 2}
+        )
+
+        result = await handler._req_replay_all_strategies({})
+
+        assert result["success"] is True
+        assert result["replayed_count"] == 1
+        assert result["skipped_count"] == 2
 
     @pytest.mark.asyncio
     async def test_failed_result(self, mock_trader, handler):
@@ -350,7 +367,7 @@ class TestUpdateStrategyPositionDetail:
         s = make_strategy()
         holder = SimpleNamespace(pos_long=0, pos_short=0)  # logger 会读取派生字段
         s._get_or_create_position = Mock(return_value=holder)
-        s.save_positions = Mock()
+        s.save_state = Mock()
         with_strategy(mock_trader, s)
 
         r = await handler._req_update_strategy_position_detail(
@@ -369,7 +386,7 @@ class TestUpdateStrategyPositionDetail:
         assert holder.pos_long_td == 2
         assert holder.pos_long_yd == 1
         assert holder.hold_price_long == 3850.0
-        s.save_positions.assert_called_once()
+        s.save_state.assert_called_once()
 
 
 @pytest.mark.unit
@@ -386,24 +403,18 @@ class TestDeleteStrategyPosition:
         assert "合约代码" in r["message"]
 
     @pytest.mark.asyncio
-    async def test_success_clears_db(self, mock_trader, handler):
+    async def test_success_clears_cache(self, mock_trader, handler):
         s = make_strategy()
         s._positions = {"IM2603": make_strat_pos()}
-        engine = with_strategy(mock_trader, s)
-        # strategy.strategy_manager 链路存在 → 走 DB 清理
-        s.strategy_manager = MagicMock()
-        s.strategy_manager.trading_engine = engine
-        with patch("qtrader.trader.dao.position_dao.StrategyPositionService") as svc_cls:
-            svc = svc_cls.return_value
-            svc.clear_position = AsyncMock(return_value=True)
+        with_strategy(mock_trader, s)
 
-            r = await handler._req_delete_strategy_position(
-                {"strategy_id": "rsi_001", "symbol": "IM2603"}
-            )
+        r = await handler._req_delete_strategy_position(
+            {"strategy_id": "rsi_001", "symbol": "IM2603"}
+        )
 
-            assert r["success"] is True
-            assert "IM2603" not in s._positions
-            svc.clear_position.assert_awaited_once_with("test_account_001", "rsi_001", "IM2603")
+        assert r["success"] is True
+        assert "IM2603" not in s._positions
+        s.save_state.assert_called_once()
 
     @pytest.mark.asyncio
     async def test_success_without_strategy_manager(self, mock_trader, handler):

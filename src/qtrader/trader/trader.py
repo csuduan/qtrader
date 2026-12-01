@@ -661,6 +661,11 @@ class Trader:
                 await self._persist_task
             logger.info(f"Trader [{self.account_id}] 批量持久化任务已停止")
 
+        # 强制刷新策略缓存（进程退出前把策略配置、启停、信号、持仓写盘）
+        if self.strategy_manager:
+            self.strategy_manager.flush_strategies()
+            logger.info(f"Trader [{self.account_id}] 策略缓存已强制刷新")
+
         # 强制持久化剩余数据
         await self._batch_persist()
         logger.info(f"Trader [{self.account_id}] 剩余数据已强制持久化")

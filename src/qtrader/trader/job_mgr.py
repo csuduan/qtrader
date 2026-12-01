@@ -13,7 +13,6 @@ from sqlalchemy import select
 from qtrader.app_context import get_app_context
 from qtrader.models.po import AlarmPo as AlarmModel
 from qtrader.models.po import SwitchPosImportPo
-from qtrader.trader.dao.position_dao import StrategyPositionService
 from qtrader.trader.switch_mgr import SwitchPosManager
 from qtrader.trader.trading_engine import TradingEngine
 from qtrader.utils.async_database import get_async_session
@@ -470,15 +469,15 @@ class JobManager:
             return
         strategy_manager.settle_positions()
         # 4. 持久化策略持仓状态
-        await self._persist_strategy_positions()
+        self._persist_strategy_positions()
         logger.info("收盘处理任务完成")
 
     @logger.catch(message="持久化策略持仓失败")
-    async def _persist_strategy_positions(self) -> None:
+    def _persist_strategy_positions(self) -> None:
         """
-        持久化策略持仓状态
+        持久化策略持仓状态（写入策略缓存）
 
-        获取所有策略的持仓信息并保存到数据库
+        获取所有策略的持仓信息并保存
         结算后今仓变昨仓，持仓均价更新为收盘价
         """
         ctx = get_app_context()
@@ -486,20 +485,7 @@ class JobManager:
         if not strategy_manager:
             logger.warning("策略管理器未初始化，跳过策略持仓持久化")
             return
-        # 持久化服务
-        position_service = StrategyPositionService()
-        persist_count = 0
+        # 停用策略的持仓同样经过结算，一并写入
         for strategy in strategy_manager.strategies.values():
-            if not strategy.enabled:
-                continue
-            # 遍历策略的所有合约持仓
-            for position in strategy.get_all_positions().values():
-                if position.total_pos <= 0:
-                    continue
-                # 使用服务保存
-                if position_service.save_position(position):
-                    persist_count += 1
-        if persist_count > 0:
-            logger.info(f"已持久化 {persist_count} 条策略持仓记录")
-        else:
-            logger.info("没有需要持久化的策略持仓")
+            strategy.save_state()
+        logger.info("策略持仓已写入策略缓存")

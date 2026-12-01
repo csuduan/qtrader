@@ -290,15 +290,15 @@ class TestClosingProcess:
     @pytest.mark.asyncio
     async def test_settles_and_persists(self, job, app_paths):
         sm = MagicMock()
-        sm.strategies = {}
+        strategy = MagicMock()
+        sm.strategies = {"rsi_001": strategy}
         ctx = get_app_context()
         old = ctx.get(AppContext.KEY_STRATEGY_MANAGER)
         ctx.set(AppContext.KEY_STRATEGY_MANAGER, sm)
         try:
-            with patch("qtrader.trader.job_mgr.StrategyPositionService") as svc_cls:
-                await job.closing_process()
+            await job.closing_process()
 
-                sm.settle_positions.assert_called_once()
-                svc_cls.assert_called_once()
+            sm.settle_positions.assert_called_once()
+            strategy.save_state.assert_called_once()
         finally:
             ctx.set(AppContext.KEY_STRATEGY_MANAGER, old)

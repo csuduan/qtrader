@@ -450,6 +450,8 @@ export interface StrategyRes {
   // 持仓信息（区分多头和空头）
   pos_long: number  // 多头持仓量
   pos_short: number  // 空头持仓量
+  /** 未了结信号净头寸（正多负空），与净持仓(pos_long-pos_short)不一致时列表提示 */
+  signal_pos_net?: number
   pos_price: number | null  // 持仓均价
   // 多合约持仓详情
   positions?: StrategyPosition[]
@@ -501,6 +503,8 @@ export interface OrderCmd {
   offset?: 'OPEN' | 'CLOSE' | 'CLOSETODAY' | null
   limit_price?: number | null
   source?: string | null
+  /** 备注（报单意图，如"信号：平多头(锁仓)"：平多本意，锁仓下反向开空执行） */
+  remark?: string | null
   started_at?: string | null
   finished_at?: string | null
   total_orders?: number

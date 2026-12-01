@@ -307,7 +307,7 @@ class TestCollectBarSubscriptions:
     def _make_strategy(self, enabled: bool, symbol: str, bar: str = "M1"):
         strategy = MagicMock()
         strategy.enabled = enabled
-        strategy.symbol = symbol
+        strategy.params = {"symbol": symbol}
         strategy.bar = bar
         return strategy
 

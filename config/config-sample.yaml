@@ -9,6 +9,7 @@ paths:
   target_pos: "/opt/data/qtrader/target_pos"
   params: "/opt/data/qtrader/params"
   export: "/opt/data/qtrader/export"
+  strategy: "/opt/data/qtrader/strategy"  # 策略缓存目录（按账户分子目录，每策略一个JSON）
 
 # 全局告警配置
 alert:

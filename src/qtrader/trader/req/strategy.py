@@ -103,6 +103,7 @@ class StrategyReqHandler(BaseReqHandler):
                 signal=strategy.get_signal(),
                 pos_long=sum(pos.pos_long for pos in positions),
                 pos_short=sum(pos.pos_short for pos in positions),
+                signal_pos_net=strategy.signal_net_volume(),
                 positions=positions,
                 trading_status=strategy.get_trading_status(),
             )
@@ -169,6 +170,7 @@ class StrategyReqHandler(BaseReqHandler):
                 signals=strategy.get_today_signals(),
                 pos_long=sum(pos.pos_long for pos in positions),
                 pos_short=sum(pos.pos_short for pos in positions),
+                signal_pos_net=strategy.signal_net_volume(),
                 positions=positions,
                 trading_status=strategy.get_trading_status(),
             )
@@ -201,6 +203,7 @@ class StrategyReqHandler(BaseReqHandler):
                     "success": True,
                     "message": "回播完成",
                     "replayed_count": result.get("replayed_count", 0),
+                    "skipped_count": result.get("skipped_count", 0),
                 }
             else:
                 return {"success": False, "message": result.get("message", "回播失败")}
@@ -284,6 +287,32 @@ class StrategyReqHandler(BaseReqHandler):
         except Exception as e:
             logger.exception("清除策略信号失败")
             return {"success": False, "message": f"清除失败: {e}"}
+
+    @request("delete_strategy_signal")
+    async def _req_delete_strategy_signal(self, data: dict[str, Any]) -> dict[str, Any]:
+        """处理删除单条策略信号请求"""
+        if self.trader.strategy_manager is None:
+            return {"success": False, "message": "策略管理器未初始化"}
+        if self.trader.trading_engine is None:
+            return {"success": False, "message": "交易引擎未初始化"}
+
+        strategy_id = data.get("strategy_id")
+        signal_id = data.get("signal_id")
+        if not strategy_id or not signal_id:
+            return {"success": False, "message": "缺少 strategy_id 或 signal_id"}
+
+        strategy = self.trader.strategy_manager.strategies.get(strategy_id)
+        if not strategy:
+            return {"success": False, "message": f"策略 {strategy_id} 不存在"}
+
+        try:
+            strategy.delete_signal(signal_id)
+            return {"success": True, "message": "信号已删除"}
+        except ValueError as e:
+            return {"success": False, "message": str(e)}
+        except Exception as e:
+            logger.exception("删除策略信号失败")
+            return {"success": False, "message": f"删除失败: {e}"}
 
     @request("update_strategy_position_detail")
     async def _req_update_strategy_position_detail(self, data: dict[str, Any]) -> dict[str, Any]:
@@ -374,8 +403,8 @@ class StrategyReqHandler(BaseReqHandler):
             position.close_profit_long = position_data.get("close_profit_long", 0.0)
             position.close_profit_short = position_data.get("close_profit_short", 0.0)
 
-            # 保存到数据库
-            strategy.save_positions()
+            # 写入策略缓存
+            strategy.save_state()
 
             logger.info(
                 f"策略 [{strategy_id}] {symbol} 持仓已更新: 多{position.pos_long} 空{position.pos_short}"
@@ -406,22 +435,10 @@ class StrategyReqHandler(BaseReqHandler):
             if not symbol:
                 return {"success": False, "message": "合约代码不能为空"}
 
-            # 从内存中删除持仓
+            # 从内存中删除持仓，并写入策略缓存
             if symbol in strategy._positions:
                 del strategy._positions[symbol]
-
-            # 从数据库中删除持仓
-            if strategy.strategy_manager:
-                account_id = (
-                    strategy.strategy_manager.trading_engine.account_id
-                    if strategy.strategy_manager.trading_engine
-                    else None
-                )
-                if account_id:
-                    from qtrader.trader.dao.position_dao import StrategyPositionService
-
-                    service = StrategyPositionService()
-                    await service.clear_position(account_id, strategy_id, symbol)
+            strategy.save_state()
 
             logger.info(f"策略 [{strategy_id}] {symbol} 持仓已删除")
             return {"success": True, "message": "持仓已删除"}

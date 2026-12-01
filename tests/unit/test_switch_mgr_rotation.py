@@ -459,6 +459,49 @@ class TestExecutePositionRotation:
         assert all(c.source == "换仓:SHFE.rb2509" for c in cmds)
 
     @pytest.mark.asyncio
+    async def test_cmd_remark_describes_intent(self):
+        """报单指令备注描述报单本意（开平+多空）：买入平空、卖出平多与开仓不混淆"""
+        cases = [
+            ("OPEN", "BUY"),
+            ("OPEN", "SELL"),
+            ("CLOSE", "SELL"),
+            ("CLOSE", "BUY"),
+            ("CLOSETODAY", "BUY"),
+        ]
+        self.mgr.get_today_instructions = MagicMock(
+            return_value=[
+                make_instruction(
+                    id=i,
+                    offset=offset,
+                    direction=direction,
+                    price=0,
+                    volume=1,
+                    remaining_volume=1,
+                )
+                for i, (offset, direction) in enumerate(cases, start=1)
+            ]
+        )
+        self.mgr._check_instruction = MagicMock(return_value=True)
+        cmds = []
+
+        def fake_insert(cmd):
+            cmds.append(cmd)
+            return cmd
+
+        self.mgr.trading_engine.insert_order_cmd = fake_insert
+        self.mgr._monitor_order_commands = AsyncMock()
+        await self.mgr.execute_position_rotation(is_manual=True)
+
+        # 平仓/平今指令排在开仓之前执行
+        assert [(c.direction.value, c.offset.value, c.remark) for c in cmds] == [
+            ("SELL", "CLOSE", "换仓：平多头"),
+            ("BUY", "CLOSE", "换仓：平空头"),
+            ("BUY", "CLOSETODAY", "换仓：平空头"),
+            ("BUY", "OPEN", "换仓：开多头"),
+            ("SELL", "OPEN", "换仓：开空头"),
+        ]
+
+    @pytest.mark.asyncio
     async def test_filled_instruction_marked_completed(self):
         """已成交手数达到目标时应标记 COMPLETED 且不再报单"""
         inst = make_instruction(id=1, volume=2, filled_volume=2, remaining_volume=0)

@@ -3,9 +3,11 @@ StrategyManager 单元测试
 
 覆盖当前 API 的核心行为：事件注册与分发（tick/bar/order/trade）、
 策略启停、订阅、结算、下单映射（order_strategy_map）、撤单校验、
-策略持仓查询与保存、CSV 参数加载。不加载真实策略类与数据库。
+策略持仓查询与保存、CSV 参数加载、回播（停用策略跳过）。不加载真实策略类与数据库。
 """
 
+import asyncio
+from datetime import datetime
 from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
 import pytest
@@ -21,13 +23,16 @@ from qtrader.models.object import (
     TradeData,
 )
 from qtrader.trader.order_cmd import OrderCmd
-from qtrader.trader.strategy_manager import StrategyManager, load_csv_file, load_strategy_params
+from qtrader.trader.strategy_manager import StrategyManager
+from qtrader.utils.params_loader import load_csv_file, load_strategy_params
 from qtrader.utils.async_event_engine import EventTypes
 from qtrader.utils.config_loader import StrategyConfig
 
 
 def make_config(symbol: str = "SHFE.rb2505", **overrides) -> StrategyConfig:
-    config = StrategyConfig(enabled=True, type="rsi_strategy", symbol=symbol, bar="M1")
+    config = StrategyConfig(
+        enabled=True, type="rsi_strategy", bar="M1", params={"symbol": symbol}
+    )
     for key, value in overrides.items():
         setattr(config, key, value)
     return config
@@ -368,15 +373,6 @@ class TestStrategyPositions:
     def test_get_all_strategy_positions_unknown(self, manager):
         assert manager.get_all_strategy_positions("nope") == {}
 
-    async def test_save_strategy_position_adds_account_id(self, manager):
-        pos = PositionData(symbol="SHFE.rb2505", exchange="SHFE", pos_long_td=1)
-
-        with patch.object(manager, "_position_service") as mock_service:
-            mock_service.save_position = AsyncMock(return_value=True)
-            assert await manager.save_strategy_position(pos) is True
-
-        assert pos.extras["account_id"] == "test_account_001"
-
     def test_get_position_from_engine(self, manager, engine):
         pos = PositionData(symbol="SHFE.rb2505", exchange="SHFE", pos_long_td=1)
         engine.positions = {"SHFE.rb2505": pos}
@@ -399,7 +395,7 @@ class TestParamLoading:
             encoding="utf-8",
         )
 
-        with patch("qtrader.trader.strategy_manager._csv_cache", {}):
+        with patch("qtrader.utils.params_loader._csv_cache", {}):
             result = load_csv_file(str(csv_path))
 
         assert result["rsi_001"]["k1"] == "10"
@@ -407,7 +403,7 @@ class TestParamLoading:
         assert len(result) == 2  # 空 strategy_id 行被忽略
 
     def test_load_csv_file_missing(self):
-        with patch("qtrader.trader.strategy_manager._csv_cache", {}):
+        with patch("qtrader.utils.params_loader._csv_cache", {}):
             assert load_csv_file("/nonexistent/x.csv") == {}
 
     def test_load_strategy_params_merges_csv(self, tmp_path):
@@ -420,8 +416,8 @@ class TestParamLoading:
         )
 
         with (
-            patch("qtrader.trader.strategy_manager._csv_cache", {}),
-            patch("qtrader.trader.strategy_manager.get_config_loader") as mock_loader,
+            patch("qtrader.utils.params_loader._csv_cache", {}),
+            patch("qtrader.utils.params_loader.get_config_loader") as mock_loader,
         ):
             mock_loader.return_value._load_app_config.return_value = app_config
             params = load_strategy_params(config, "rsi_001")
@@ -442,8 +438,8 @@ class TestParamLoading:
         (tmp_path / "params.csv").write_text("strategy_id,rsi_period\nother,14\n", encoding="utf-8")
 
         with (
-            patch("qtrader.trader.strategy_manager._csv_cache", {}),
-            patch("qtrader.trader.strategy_manager.get_config_loader") as mock_loader,
+            patch("qtrader.utils.params_loader._csv_cache", {}),
+            patch("qtrader.utils.params_loader.get_config_loader") as mock_loader,
         ):
             mock_loader.return_value._load_app_config.return_value = app_config
             assert load_strategy_params(config, "rsi_001") == {}
@@ -499,3 +495,186 @@ class TestEnsureSymbolSubscription:
 
         engine.subscribe_symbol.assert_not_called()
         engine.subscribe_bars.assert_not_called()
+
+
+@pytest.mark.unit
+class TestReplay:
+    """回播：仅回播启用中的策略，停用的策略跳过且保持停用"""
+
+    @staticmethod
+    def _strategy(strategy_id: str, enabled: bool) -> MagicMock:
+        """构造策略mock：enable()如实改写enabled并记录调用，init成功"""
+        s = make_strategy(strategy_id, enabled=enabled)
+        calls: list[tuple[bool, bool]] = []
+        s.enable_calls = calls
+
+        def enable(status: bool = True, *, persist: bool = True) -> bool:
+            calls.append((status, persist))
+            s.enabled = status
+            return True
+
+        s.enable = enable
+        s.init = AsyncMock(return_value=True)
+        return s
+
+    @staticmethod
+    def _prepare(manager, engine, n_bars: int = 2) -> None:
+        engine.trading_day = datetime(2026, 9, 3)
+        manager.load_hist_bars = AsyncMock(return_value=[Mock() for _ in range(n_bars)])
+
+    @pytest.mark.asyncio
+    async def test_replay_enabled_strategy(self, manager, engine):
+        """启用中的策略：暂停 -> 初始化 -> 回放当日bar -> 恢复启用"""
+        self._prepare(manager, engine)
+        s = self._strategy("on", enabled=True)
+
+        assert await manager.replay_strategy(s) is True
+
+        s.init.assert_awaited_once()
+        assert s.on_bar.await_count == 2
+        # 回播结束刷盘：推演出的信号随缓存落盘
+        s.save_state.assert_called_once()
+        # 内部暂停/恢复不写缓存（persist=False），重启后不保留回播暂停态
+        assert s.enable_calls == [(False, False), (True, False)]
+        assert s.enabled is True
+
+    @pytest.mark.asyncio
+    async def test_replay_skips_disabled_strategy(self, manager, engine):
+        """停用的策略不回播：不初始化不放bar，也不被重新启用"""
+        self._prepare(manager, engine)
+        s = self._strategy("off", enabled=False)
+
+        assert await manager.replay_strategy(s) is False
+
+        s.init.assert_not_awaited()
+        s.on_bar.assert_not_awaited()
+        manager.load_hist_bars.assert_not_awaited()
+        s.save_state.assert_not_called()
+        assert s.enable_calls == []
+        assert s.enabled is False
+
+    @pytest.mark.asyncio
+    async def test_replay_all_keeps_disabled_strategy_disabled(self, manager, engine):
+        """回播全部：停用策略跳过且保持停用，启用策略回播后恢复启用"""
+        self._prepare(manager, engine)
+        on = self._strategy("on", enabled=True)
+        off = self._strategy("off", enabled=False)
+        manager.strategies = {"on": on, "off": off}
+
+        result = await manager.replay_all_strategies()
+
+        assert result == {
+            "success": True,
+            "replayed_count": 1,
+            "skipped_count": 1,
+            "message": "成功回播 1 个策略",
+        }
+        off.init.assert_not_awaited()
+        off.on_bar.assert_not_awaited()
+        assert off.enable_calls == [] and off.enabled is False
+        assert on.on_bar.await_count == 2 and on.enabled is True
+        engine.pause.assert_called_once()
+
+    @pytest.mark.asyncio
+    async def test_replay_all_all_enabled_reports_zero_skipped(self, manager, engine):
+        """全部启用时跳过数为0，逐个回播"""
+        self._prepare(manager, engine)
+        manager.strategies = {sid: self._strategy(sid, True) for sid in ("a", "b")}
+
+        result = await manager.replay_all_strategies()
+
+        assert result["replayed_count"] == 2 and result["skipped_count"] == 0
+
+
+# ==================== TestStartupRestore ====================
+
+
+@pytest.mark.unit
+class TestStartupRestore:
+    """启动恢复：缓存优先，回退配置文件；退出前强刷缓存"""
+
+    @staticmethod
+    def _fake_class(restored: bool = False, inited: bool = True):
+        """构造可实例化的假策略类，记录创建的实例
+
+        Args:
+            restored: restore_config 返回值（缓存是否命中）
+            inited: init 返回值（策略初始化是否成功）
+        """
+        created: list = []
+
+        class FakeStrategy:
+            def __init__(self, strategy_id: str, config: StrategyConfig):
+                self.strategy_id = strategy_id
+                self.config = config
+                self.symbol = config.params.get("symbol", "")
+                self.bar_subscriptions: list[str] = []
+                self.restore_config = Mock(return_value=restored)
+                self.restore_positions = Mock()
+                self.save_state = Mock()
+                self.init = AsyncMock(return_value=inited)
+                created.append(self)
+
+        return FakeStrategy, created
+
+    def _run_load(self, manager, fake_class):
+        manager.strategies_configs = {"rsi_001": make_config()}
+        with (
+            patch("qtrader.trader.strategy.get_strategy_class", return_value=fake_class),
+            patch(
+                "qtrader.trader.strategy_manager.load_strategy_params"
+            ) as reload_params,
+        ):
+            asyncio.run(manager._load_strategies())
+            return reload_params
+
+    def test_config_fallback_when_no_cache(self, manager, engine):
+        """无缓存：restore_config返回False → 重读配置文件参数，init后写缓存"""
+        fake_class, created = self._fake_class()
+        reload_params = self._run_load(manager, fake_class)
+
+        assert len(created) == 1
+        created[0].init.assert_awaited_once()
+        reload_params.assert_called_once()
+        created[0].restore_positions.assert_called_once()
+        created[0].save_state.assert_called_once()
+
+    def test_cache_first_skips_param_reload(self, manager, engine):
+        """缓存命中：不再重读配置文件参数，init后写缓存"""
+        fake_class, created = self._fake_class(restored=True)
+        reload_params = self._run_load(manager, fake_class)
+
+        reload_params.assert_not_called()
+        created[0].save_state.assert_called_once()
+        created[0].restore_positions.assert_called_once()
+
+    def test_init_failure_skips_save(self, manager, engine):
+        """init失败不写缓存（避免空状态覆盖有效缓存）"""
+        fake_class, created = self._fake_class(inited=False)
+        self._run_load(manager, fake_class)
+
+        created[0].save_state.assert_not_called()
+
+    def test_flush_strategies_saves_all(self, manager):
+        """进程退出前逐策略强刷缓存"""
+        s1, s2 = make_strategy("a"), make_strategy("b")
+        manager.strategies = {"a": s1, "b": s2}
+
+        manager.flush_strategies()
+
+        s1.save_state.assert_called_once()
+        s2.save_state.assert_called_once()
+
+    async def test_reset_strategies_reloads_and_saves(self, manager, engine):
+        """定时重载/初始化按钮：重读配置文件参数后写缓存（重启不回退）"""
+        s = make_strategy("rsi_001")
+        s.init = AsyncMock(return_value=True)
+        manager.strategies = {"rsi_001": s}
+
+        with patch(
+            "qtrader.trader.strategy_manager.load_strategy_params"
+        ) as reload_params:
+            await manager.reset_strategies()
+
+        reload_params.assert_called_once()
+        s.save_state.assert_called_once()

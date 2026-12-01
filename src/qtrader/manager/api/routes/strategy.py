@@ -373,6 +373,41 @@ async def update_strategy_signal(
         return error_response(message=f"更新策略信号失败: {e}")
 
 
+@router.post("/{strategy_id}/delete-signal")
+async def delete_strategy_signal(
+    strategy_id: str,
+    signal_id: str = Body(..., embed=True, description="要删除的信号ID"),
+    account_id: str = Query(..., description="账户ID"),
+    trading_manager: TradingManager = Depends(get_trading_manager),
+) -> Response:
+    """
+    删除单条策略信号（仅限已了结且无在途指令的信号）
+
+    Args:
+        strategy_id: 策略ID
+        signal_id: 信号ID
+        account_id: 账户ID
+
+    Returns:
+        操作结果
+    """
+    try:
+        trader = trading_manager.get_trader(account_id)
+        if not trader:
+            _handle_trader_not_found(account_id)
+
+        result = await trader.delete_strategy_signal(strategy_id, signal_id)
+        if not result.get("success"):
+            return error_response(message=result.get("message", "删除信号失败"))
+
+        return success_response(message=f"策略 {strategy_id} 信号已删除")
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.exception("删除策略信号失败")
+        return error_response(message=f"删除策略信号失败: {e}")
+
+
 @router.post("/{strategy_id}/update-position")
 async def update_strategy_position(
     strategy_id: str,
@@ -530,7 +565,11 @@ async def replay_all_strategies(
 
         if isinstance(response, dict) and response.get("success"):
             return success_response(
-                message="回播完成", data={"replayed_count": response.get("replayed_count", 0)}
+                message="回播完成",
+                data={
+                    "replayed_count": response.get("replayed_count", 0),
+                    "skipped_count": response.get("skipped_count", 0),
+                },
             )
         else:
             error_msg = (

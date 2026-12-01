@@ -30,7 +30,7 @@ from qtrader.models.object import (
     TickData,
     TradeData,
 )
-from qtrader.trader.order_cmd import OrderCmd
+from qtrader.trader.order_cmd import OrderCmd, OrderCmdStatus
 from qtrader.trader.strategy.base_strategy import BaseParam, BaseStrategy, Signal, SignalStatus
 from qtrader.utils.config_loader import StrategyConfig
 
@@ -43,9 +43,6 @@ def strategy_config() -> StrategyConfig:
     return StrategyConfig(
         enabled=True,
         type="test_strategy",
-        symbol="SHFE.rb2505",
-        exchange="SHFE",
-        volume=5,
         bar="M1",
         params={
             "symbol": "SHFE.rb2505",
@@ -86,6 +83,7 @@ def strategy(strategy_config: StrategyConfig) -> BaseStrategy:
     strategy.strategy_manager.get_position = Mock(return_value=None)
     strategy.strategy_manager.load_hist_bars = AsyncMock(return_value=[])
     strategy.strategy_manager.trading_engine = MagicMock()
+    strategy.strategy_manager.trading_engine.account_id = "test_account_001"
     strategy.trading_engine = MagicMock()
     strategy.trading_engine.get_contract.return_value = ContractData(
         symbol="rb2505", exchange=Exchange.SHFE, name="螺纹钢", multiple=10, pricetick=1.0
@@ -101,7 +99,7 @@ class TestBaseParam:
 
     def test_get_param_definitions_returns_correct_structure(self):
         """测试 get_param_definitions() 返回正确的类型和结构"""
-        param = BaseParam()
+        param = BaseParam(symbol="SHFE.rb2505")
         definitions = param.get_param_definitions()
 
         assert isinstance(definitions, list)
@@ -117,7 +115,7 @@ class TestBaseParam:
 
     def test_get_param_definitions_types(self):
         """测试参数类型推断是否正确"""
-        param = BaseParam()
+        param = BaseParam(symbol="SHFE.rb2505")
         definitions = param.get_param_definitions()
 
         type_mapping = {
@@ -150,7 +148,7 @@ class TestBaseParam:
                 json_schema_extra={"choices": [("普通RSI", 0), ("高波模式", 1)]},
             )
 
-        definitions = ParamWithChoices().get_param_definitions()
+        definitions = ParamWithChoices(symbol="SHFE.rb2505").get_param_definitions()
         mode_def = next(d for d in definitions if d["key"] == "mode")
 
         assert mode_def["type"] == "select"
@@ -163,12 +161,12 @@ class TestBaseParam:
     def test_param_pydantic_validation(self):
         """测试 Pydantic 验证规则工作正常"""
         # 正常值
-        param = BaseParam(volume=10, max_position=100)
+        param = BaseParam(symbol="SHFE.rb2505", volume=10, max_position=100)
         assert param.volume == 10
         assert param.max_position == 100
 
         # 边界值
-        param = BaseParam(volume=0)
+        param = BaseParam(symbol="SHFE.rb2505", volume=0)
         assert param.volume == 0
 
 
@@ -231,7 +229,7 @@ class TestBaseStrategyInitialization:
 
         assert strategy.strategy_id == "test_strategy"
         assert strategy.config == strategy_config
-        assert strategy.symbol == strategy_config.symbol
+        assert strategy.symbol == strategy_config.params["symbol"]
         assert strategy.bar_type == strategy_config.bar
 
     def test_initial_state(self, strategy: BaseStrategy):
@@ -454,6 +452,19 @@ class TestBaseStrategyUpdateSignal:
         # 序列化为中文字符串（前端展示契约）
         assert sig.model_dump()["status"] == "已结束"
 
+    def test_signal_net_volume(self, strategy: BaseStrategy):
+        """信号净头寸：未了结信号按方向累计剩余手数，已了结不计"""
+        strategy.signals = [
+            Signal(signal_id="l", entry_volume=2, entry_filled_volume=2),  # 多2
+            Signal(signal_id="s", entry_volume=-3, entry_filled_volume=1),  # 空1（部分建仓）
+            Signal(signal_id="x", entry_volume=1, entry_filled_volume=1,
+                   exit_date="2026-12-01", exit_filled_volume=1),  # 已了结
+            Signal(signal_id="e", entry_volume=2, entry_filled_volume=2,
+                   exit_date="2026-12-01", exit_filled_volume=1),  # 退出中，剩1多
+        ]
+        assert strategy.signal_net_volume() == 2 - 1 + 1
+        assert strategy.signal_net_volume() != 0
+
     def test_exit_filled_requires_exit_date(self, strategy: BaseStrategy):
         """退出成交手数以退出日期为前提，缺日期拒绝更新"""
         strategy.signal = Signal(signal_id="s1", entry_volume=1, entry_filled_volume=1)
@@ -507,9 +518,9 @@ class TestBaseStrategyUpdateSignal:
             strategy.update_signal({"entry_time": "invalid_datetime"})
 
     def test_update_signal_persists(self, strategy: BaseStrategy, monkeypatch):
-        """手动更新信号后异步落库（否则重启恢复旧台账）"""
+        """手动更新信号后写策略缓存（否则重启恢复旧台账）"""
         saved = []
-        monkeypatch.setattr(strategy, "_save_signals_bg", lambda: saved.append(1))
+        monkeypatch.setattr(strategy, "save_state", lambda: saved.append(1))
         strategy.signal = Signal(signal_id="s1", entry_volume=1)
 
         strategy.update_signal({"signal_id": "s1", "entry_price": 3500.0})
@@ -517,87 +528,146 @@ class TestBaseStrategyUpdateSignal:
         assert saved
 
     def test_add_signal_persists(self, strategy: BaseStrategy, monkeypatch):
-        """手动添加信号后异步落库"""
+        """手动添加信号后写策略缓存"""
         saved = []
-        monkeypatch.setattr(strategy, "_save_signals_bg", lambda: saved.append(1))
+        monkeypatch.setattr(strategy, "save_state", lambda: saved.append(1))
 
         strategy.add_signal({"side": 1, "entry_volume": 1})
 
         assert saved
 
-    def test_clear_signal_deletes_db(self, strategy: BaseStrategy, monkeypatch):
-        """清除信号同步删除DB记录（upsert删不掉消失的行，否则重启复活）"""
-        deleted = []
-        monkeypatch.setattr(strategy, "_delete_signals_bg", lambda: deleted.append(1))
+    def test_clear_signal_persists(self, strategy: BaseStrategy, monkeypatch):
+        """清除信号写缓存（否则重启后信号复活）"""
+        saved = []
+        monkeypatch.setattr(strategy, "save_state", lambda: saved.append(1))
         strategy.signal = Signal(signal_id="s1", entry_volume=1)
 
         strategy.clear_signal()
 
         assert strategy.signals == []
-        assert deleted
+        assert saved
 
-    def test_clear_signal_empty_no_delete(self, strategy: BaseStrategy, monkeypatch):
-        """无信号时清除不触发删除"""
-        deleted = []
-        monkeypatch.setattr(strategy, "_delete_signals_bg", lambda: deleted.append(1))
+    def test_clear_signal_empty_no_save(self, strategy: BaseStrategy, monkeypatch):
+        """无信号时清除不写缓存"""
+        saved = []
+        monkeypatch.setattr(strategy, "save_state", lambda: saved.append(1))
 
         strategy.clear_signal()
 
-        assert not deleted
+        assert not saved
 
 
 # ==================== TestSignalPersistence ====================
 
 
 class TestSignalPersistence:
-    """信号持久化：未触发过order_cmd的推演信号不落库"""
+    """信号缓存：未触发过order_cmd的推演信号不写入缓存文件"""
 
-    def test_signal_values_excludes_derived(self, strategy: BaseStrategy):
-        """落库字段不含派生字段"""
-        values = strategy._signal_values(Signal(signal_id="s1", entry_volume=1))
-        assert "side" not in values
-        assert "status" not in values
-
-    @pytest.mark.asyncio
-    async def test_save_signals_skips_unpersisted(self, strategy: BaseStrategy, monkeypatch):
-        """未登记落库的信号不写入signals表，已登记信号正常写入"""
-        added = []
-
-        class FakeSession:
-            def add(self, obj):
-                added.append(obj)
-
-        class FakeCtx:
-            async def __aenter__(self):
-                return FakeSession()
-
-            async def __aexit__(self, *args):
-                return False
-
-        monkeypatch.setattr(
-            "qtrader.trader.strategy.base_strategy.get_async_session", lambda: FakeCtx()
-        )
-        monkeypatch.setattr(
-            "qtrader.trader.strategy.base_strategy.fetch_all", AsyncMock(return_value=[])
-        )
-        await strategy.init(datetime.now())
+    def test_save_state_caches_all_signals(self, strategy: BaseStrategy):
+        """全部信号写入缓存文件（含未发单的推演信号，无order_cmd门槛）"""
+        strategy.trading_day = datetime(2026, 12, 1)
         strategy.signal = Signal(signal_id="v1", entry_volume=1)
         strategy.signal = Signal(signal_id="r1", entry_volume=1)
-        strategy._persisted_signal_ids.add("r1")
 
-        await strategy._save_signals()
+        strategy.save_state()
+        state = BaseStrategy._load_state(strategy)
+        assert state is not None
+        assert [s.signal_id for s in state.signals] == ["v1", "r1"]
 
-        assert [po.signal_id for po in added] == ["r1"]
+    def test_cache_drops_finished_before_today(self, strategy: BaseStrategy):
+        """有效信号口径：未完结的 + 完结日期等于今天的；更早的完结信号不写"""
+        strategy.trading_day = datetime(2026, 12, 1)
+        kept_today = Signal(
+            signal_id="k1", entry_volume=1, entry_filled_volume=1,
+            exit_date="2026-12-01", exit_filled_volume=1,
+        )
+        dropped = Signal(
+            signal_id="d1", entry_volume=1, entry_filled_volume=1,
+            exit_date="2026-11-30", exit_filled_volume=1,
+        )
+        holding = Signal(signal_id="h1", entry_volume=1, entry_filled_volume=1)
+        strategy.signals = [kept_today, dropped, holding]
+
+        assert [s.signal_id for s in strategy._effective_signals()] == ["k1", "h1"]
 
     @pytest.mark.asyncio
-    async def test_send_order_cmds_persists_signal(self, strategy: BaseStrategy):
-        """首次发出带signal_id的指令：信号登记落库"""
+    async def test_signal_cached_on_fill(self, strategy: BaseStrategy):
+        """信号成交回填后写入缓存（重启可恢复台账）"""
         await strategy.init(datetime.now())
-        strategy.signal = Signal(signal_id="s1", entry_volume=2)
+        strategy.signal = Signal(signal_id="s1", entry_volume=1)
 
         await strategy.execute_signals()
+        cmd = strategy._pending_cmds[0]
+        cmd.filled_volume = 1
+        cmd.filled_price = 3500.0
+        cmd.status = OrderCmdStatus.FINISHED
+        strategy._on_cmd_change(cmd)
 
-        assert "s1" in strategy._persisted_signal_ids
+        state = BaseStrategy._load_state(strategy)
+        assert [s.signal_id for s in state.signals] == ["s1"]
+
+
+class TestDeleteSignal:
+    """删除单条信号：仅限已了结且无在途指令的信号"""
+
+    def _finished_signal(self) -> Signal:
+        return Signal(
+            signal_id="s1",
+            entry_volume=1,
+            entry_filled_volume=1,
+            exit_date="2026-12-01",
+            exit_filled_volume=1,
+        )
+
+    def test_delete_finished_signal(self, strategy: BaseStrategy, monkeypatch):
+        """已了结信号：内存移除、登记清除并写缓存"""
+        saved = []
+        monkeypatch.setattr(strategy, "save_state", lambda: saved.append(1))
+        strategy.signal = self._finished_signal()
+
+        strategy.delete_signal("s1")
+
+        assert strategy.signals == []
+        assert saved
+
+    def test_delete_zero_fill_signal(self, strategy: BaseStrategy, monkeypatch):
+        """零成交信号（建仓未成交的误建信号）可删除"""
+        monkeypatch.setattr(strategy, "save_state", lambda: None)
+        strategy.signal = Signal(signal_id="s1", entry_volume=1)
+
+        strategy.delete_signal("s1")
+
+        assert strategy.signals == []
+
+    def test_delete_unknown_signal_raises(self, strategy: BaseStrategy):
+        with pytest.raises(ValueError, match="信号不存在"):
+            strategy.delete_signal("nope")
+
+    def test_delete_pending_cmd_raises(self, strategy: BaseStrategy):
+        """有在途指令的信号禁止删除"""
+        strategy.signal = Signal(signal_id="s1", entry_volume=1)
+        strategy._pending_cmds.append(
+            OrderCmd(
+                symbol="SHFE.rb2505",
+                offset=Offset.OPEN,
+                direction=Direction.BUY,
+                volume=1,
+                price=0,
+                signal_id="s1",
+            )
+        )
+
+        with pytest.raises(ValueError, match="进行中的报单指令"):
+            strategy.delete_signal("s1")
+
+    def test_delete_open_exposure_allowed(self, strategy: BaseStrategy, monkeypatch):
+        """未了结持仓的信号允许删除（持仓与台账脱节由列表黄标提示，人工处理）"""
+        monkeypatch.setattr(strategy, "save_state", lambda: None)
+        strategy.signal = Signal(signal_id="s1", entry_volume=1, entry_filled_volume=1)
+
+        strategy.delete_signal("s1")
+
+        assert strategy.signals == []
 
 
 # ==================== TestBaseStrategyExecuteSignals ====================
@@ -647,6 +717,7 @@ class TestBaseStrategyExecuteSignals:
         assert order_cmd.direction == Direction.SELL
         assert order_cmd.volume == 1
         assert order_cmd.signal_id == "s1"
+        assert order_cmd.remark == "信号：平多头"
 
     @pytest.mark.asyncio
     async def test_execute_signals_exit_lock(self, strategy: BaseStrategy):
@@ -670,6 +741,7 @@ class TestBaseStrategyExecuteSignals:
         assert order_cmd.offset == Offset.OPEN
         assert order_cmd.direction == Direction.SELL
         assert order_cmd.volume == 1
+        assert order_cmd.remark == "信号：平多头(锁仓)"
 
     @pytest.mark.asyncio
     async def test_execute_signals_pending_cmd_mutex(self, strategy: BaseStrategy):
@@ -808,6 +880,75 @@ class TestDynamicCloseDecision:
 
         assert len(cmds) == 1 and cmds[0].offset == Offset.CLOSE
         assert cmds[0].direction == Direction.BUY
+
+
+# ==================== TestCmdRemark ====================
+
+
+class TestCmdRemark:
+    """报单指令备注：来源+报单本意，锁仓下开平标志与本意不符时标注(锁仓)"""
+
+    @pytest.mark.asyncio
+    async def test_plain_signal_cmds_describe_intent(self, strategy: BaseStrategy):
+        """非锁仓：备注如实描述开平与多空"""
+        await strategy.init(datetime.now())
+        fresh = Signal(signal_id="F", entry_volume=-1)
+        long_exit = Signal(
+            signal_id="L", entry_volume=1, entry_filled_volume=1, exit_date="2026-11-30"
+        )
+        short_exit = Signal(
+            signal_id="S", entry_volume=-1, entry_filled_volume=1, exit_date="2026-11-30"
+        )
+
+        assert [c.remark for c in strategy._build_entry_cmds(fresh, 1)] == ["信号：开空头"]
+        assert [c.remark for c in strategy._build_exit_cmds(long_exit, 1)] == ["信号：平多头"]
+        assert [c.remark for c in strategy._build_exit_cmds(short_exit, 1)] == ["信号：平空头"]
+
+    @pytest.mark.asyncio
+    async def test_lock_exit_marks_close_intent(self, strategy: BaseStrategy):
+        """锁仓退出：指令实为反向开仓，备注写平仓本意并标注(锁仓)"""
+        await strategy.init(datetime.now())
+        TestDynamicCloseDecision._use_cffex(strategy)
+        strategy.trading_engine.get_position.return_value = PositionData(
+            symbol="IM2612", exchange=Exchange.CFFEX, pos_long_td=1, pos_short_td=1
+        )
+        long_sig = Signal(
+            signal_id="L", symbol="IM2612", entry_volume=1, entry_filled_volume=1,
+            exit_date="2026-11-30",
+        )
+        short_sig = Signal(
+            signal_id="S", symbol="IM2612", entry_volume=-1, entry_filled_volume=1,
+            exit_date="2026-11-30",
+        )
+
+        long_cmd = strategy._build_exit_cmds(long_sig, 1)[0]
+        short_cmd = strategy._build_exit_cmds(short_sig, 1)[0]
+
+        # 平多本意 → 实际开空；平空本意 → 实际开多
+        assert (long_cmd.offset, long_cmd.direction, long_cmd.remark) == (
+            Offset.OPEN, Direction.SELL, "信号：平多头(锁仓)",
+        )
+        assert (short_cmd.offset, short_cmd.direction, short_cmd.remark) == (
+            Offset.OPEN, Direction.BUY, "信号：平空头(锁仓)",
+        )
+
+    @pytest.mark.asyncio
+    async def test_lock_activation_legs_marked_separately(self, strategy: BaseStrategy):
+        """锁仓入场拆两腿：激活腿（平反向仓）标注(锁仓)，开仓腿如实描述"""
+        await strategy.init(datetime.now())
+        TestDynamicCloseDecision._use_cffex(strategy)
+        strategy.trading_engine.get_position.return_value = None
+        strategy._positions["IM2612"] = PositionData(
+            symbol="IM2612", exchange=Exchange.CFFEX, pos_short_yd=1
+        )
+        sig = Signal(signal_id="F", symbol="IM2612", entry_volume=2)
+
+        cmds = strategy._build_entry_cmds(sig, 2)
+
+        assert [(c.offset, c.direction, c.volume, c.remark) for c in cmds] == [
+            (Offset.CLOSE, Direction.BUY, 1, "信号：开多头(锁仓)"),
+            (Offset.OPEN, Direction.BUY, 1, "信号：开多头"),
+        ]
 
 
 # ==================== TestBaseStrategyOnCmdChange ====================
@@ -1338,6 +1479,8 @@ class TestCloseStalePositions:
         assert cmds[1].direction == Direction.BUY
         assert cmds[1].offset == Offset.CLOSE
         assert cmds[1].volume == 2
+        # 备注标明来源（换月遗留平仓）与多空
+        assert [c.remark for c in cmds] == ["换月：平多头", "换月：平空头"]
 
     @pytest.mark.asyncio
     async def test_close_stale_positions_serial_legs(self, strategy: BaseStrategy):
@@ -1433,8 +1576,8 @@ class TestCloseStalePositions:
         await strategy.close_stale_positions()
         assert strategy.strategy_manager.send_order_cmd.await_count == 1
 
-        # 指令完结后不再有pending指令
-        assert not strategy._has_pending_cmd()
+        # 指令完结后不再有未完结pending指令
+        assert all(cmd.is_finished for cmd in strategy._pending_cmds)
 
         # 持仓记录仍有剩余（未成交），下次任务重新发起平仓
         await strategy.close_stale_positions()
@@ -1497,3 +1640,126 @@ class TestCloseStalePositions:
         strategy.signals[0].exit_filled_volume = 2
         await strategy.close_stale_positions()
         strategy.strategy_manager.send_order_cmd.assert_awaited_once()
+
+
+# ==================== TestStateRestore ====================
+
+
+class TestStateRestore:
+    """策略缓存恢复：配置、启停、停开停平、信号、持仓"""
+
+    def _second_strategy(self, strategy: BaseStrategy) -> BaseStrategy:
+        """同ID新实例（模拟进程重启后重新构造的策略）"""
+        fresh = BaseStrategy(strategy_id=strategy.strategy_id, strategy_config=strategy.config)
+        fresh.strategy_manager = strategy.strategy_manager
+        fresh.trading_engine = strategy.trading_engine
+        return fresh
+
+    def test_restore_config_without_cache(self, strategy: BaseStrategy):
+        """无缓存时返回False，由调用方按配置文件初始化"""
+        assert strategy.restore_config() is False
+
+    def test_restore_config_round_trip(self, strategy: BaseStrategy):
+        """写入缓存后新实例恢复参数、启停与停开停平"""
+        asyncio.run(strategy.init(datetime.now()))
+        strategy.update_params({"volume": 9})
+        strategy.enable(False)
+        strategy.set_opening_paused(True)
+        strategy.set_closing_paused(True)
+
+        fresh = self._second_strategy(strategy)
+        assert fresh.restore_config() is True
+        assert fresh.config.params["volume"] == 9
+        assert fresh.enabled is False
+        assert fresh.opening_paused is True
+        assert fresh.closing_paused is True
+
+    def test_restore_config_empty_params_falls_back(self, strategy: BaseStrategy):
+        """无参数的缓存不可用（参数缺失时启动写入的空缓存），回退配置文件"""
+        strategy.config.params = {}
+        strategy.strategy_manager.trading_engine.account_id = "test_account_001"
+        strategy.save_state()
+
+        fresh = self._second_strategy(strategy)
+        assert fresh.restore_config() is False
+
+    def test_load_signals_restores_signals(self, strategy: BaseStrategy):
+        """缓存中的信号随重启恢复"""
+        strategy.trading_day = datetime(2026, 12, 1)
+        strategy.signal = Signal(signal_id="s1", entry_volume=1)
+        strategy.save_state()
+
+        fresh = self._second_strategy(strategy)
+        fresh.trading_day = strategy.trading_day
+        fresh._load_signals()
+
+        assert [s.signal_id for s in fresh.signals] == ["s1"]
+
+    def test_restore_positions_after_init(self, strategy: BaseStrategy):
+        """持仓在init解析合约后恢复，遗留合约自动订阅行情"""
+        asyncio.run(strategy.init(datetime.now()))
+        legacy = PositionData(symbol="SHFE.rb2501", exchange=Exchange.SHFE, pos_long_yd=2)
+        current = PositionData(symbol="SHFE.rb2505", exchange=Exchange.SHFE, pos_long_yd=1)
+        strategy._positions = {"SHFE.rb2501": legacy, "SHFE.rb2505": current}
+        strategy.save_state()
+
+        fresh = self._second_strategy(strategy)
+        assert fresh.restore_config() is True  # 启动顺序：先恢复配置（含缓存持仓）
+        asyncio.run(fresh.init(datetime.now()))
+        assert fresh._positions == {}
+        fresh.restore_positions()
+
+        assert set(fresh._positions) == {"SHFE.rb2501", "SHFE.rb2505"}
+        # 与当前合约不一致的遗留持仓自动订阅行情（平仓下单需要对手价）
+        fresh.trading_engine.subscribe_symbol.assert_called_once_with(["SHFE.rb2501"])
+
+    def test_restore_positions_consumed(self, strategy: BaseStrategy):
+        """restore_positions只消费一次缓存持仓，重复调用不复活"""
+        asyncio.run(strategy.init(datetime.now()))
+        strategy._positions = {
+            "SHFE.rb2505": PositionData(
+                symbol="SHFE.rb2505", exchange=Exchange.SHFE, pos_long_yd=2
+            )
+        }
+        strategy.save_state()
+
+        fresh = self._second_strategy(strategy)
+        fresh.restore_positions()
+        fresh._positions.clear()
+        fresh.restore_positions()
+
+        assert fresh._positions == {}
+
+    def test_enable_persist_flag_controls_cache(self, strategy: BaseStrategy):
+        """enable默认写缓存；persist=False仅改内存（回播内部暂停）"""
+        asyncio.run(strategy.init(datetime.now()))
+        strategy.save_state()
+
+        strategy.enable(False, persist=False)
+        state = BaseStrategy._load_state(strategy)
+        assert state.enabled is True  # 缓存仍为启用
+        assert strategy.enabled is False
+
+        strategy.enable(False)
+        state = BaseStrategy._load_state(strategy)
+        assert state.enabled is False  # 显式停用写入缓存
+
+    def test_rejection_auto_pause_persists(self, strategy: BaseStrategy):
+        """报单被拒自动停开/停平并写入缓存，重启后保留"""
+        asyncio.run(strategy.init(datetime.now()))
+        cmd = OrderCmd(
+            symbol="SHFE.rb2505",
+            offset=Offset.OPEN,
+            direction=Direction.BUY,
+            volume=1,
+            price=0,
+        )
+        cmd.filled_volume = 0
+        cmd.finish_reason = "报单被拒"
+        cmd.status = OrderCmdStatus.FINISHED
+        strategy._on_cmd_change(cmd)
+
+        assert strategy.opening_paused is True
+        fresh = self._second_strategy(strategy)
+        assert fresh.restore_config() is True
+        assert fresh.opening_paused is True

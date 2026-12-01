@@ -24,9 +24,6 @@ strategies:
   StrRsiInDay-AM-IM01:
     enabled: true
     type: rsi_strategy
-    symbol: "IM2606"
-    exchange: "CFFEX"
-    volume: 3
     bar: "M1"
     params_file: "param_rsi_DQ.csv"
 
@@ -34,9 +31,6 @@ strategies:
   StrRsiInDay-PM-IM01:
     enabled: true
     type: rsi_strategy
-    symbol: "IM2606"
-    exchange: "CFFEX"
-    volume: 1
     bar: "M1"
     params_file: "param_rsi_DQ.csv"
 
@@ -44,9 +38,6 @@ strategies:
   StrRsiInDay-AM-IC01:
     enabled: true
     type: rsi_strategy
-    symbol: "IC2606"
-    exchange: "CFFEX"
-    volume: 1
     bar: "M1"
     params_file: "param_rsi_DQ.csv"
 
@@ -54,8 +45,5 @@ strategies:
   StrRsiInDay-PM-IC01:
     enabled: true
     type: rsi_strategy
-    symbol: "IC2606"
-    exchange: "CFFEX"
-    volume: 1
     bar: "M1"
     params_file: "param_rsi_DQ.csv"

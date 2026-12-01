@@ -464,6 +464,9 @@ class SwitchPosManager:
                     if instruction.price and instruction.price > 0
                     else None
                 )
+                # 备注：开平+多空描述报单意图（买入可为开多也可为平空，方向列单独看有歧义）
+                is_open = Offset(instruction.offset) == Offset.OPEN
+                is_long = (Direction(instruction.direction) == Direction.BUY) == is_open
                 order_cmd: OrderCmd = OrderCmd(
                     symbol=instruction.symbol,
                     direction=Direction(instruction.direction),
@@ -476,6 +479,7 @@ class SwitchPosManager:
                     order_timeout=10,
                     slip=1,
                     source=f"换仓:{instruction.symbol}",
+                    remark=f"换仓：{'开' if is_open else '平'}{'多头' if is_long else '空头'}",
                     on_change=self._on_cmd_changed,
                 )
                 self.trading_engine.insert_order_cmd(order_cmd)

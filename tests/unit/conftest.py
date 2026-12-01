@@ -2,6 +2,14 @@
 
 import pytest
 
+from qtrader.trader.strategy import state_cache
+
+
+@pytest.fixture(autouse=True)
+def _isolated_strategy_cache(monkeypatch, tmp_path):
+    """策略缓存重定向到临时目录，避免单测写入真实配置的 paths.strategy"""
+    monkeypatch.setattr(state_cache, "cache_dir", lambda: tmp_path / "strategy")
+
 
 @pytest.fixture(autouse=True)
 def _always_trading_session(monkeypatch):

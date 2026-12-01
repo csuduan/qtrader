@@ -32,6 +32,11 @@
               {{ row.source || '-' }}
             </template>
           </el-table-column>
+          <el-table-column prop="remark" label="备注" :width="isMobile ? 120 : 150" show-overflow-tooltip>
+            <template #default="{ row }">
+              {{ row.remark || '-' }}
+            </template>
+          </el-table-column>
           <el-table-column prop="symbol" label="合约" width="80" />
           <el-table-column v-if="!isMobile && localStatus === 'active'" prop="status" label="状态" :width="isMobile ? 70 : 100">
             <template #default="{ row }">

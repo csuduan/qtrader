@@ -584,7 +584,9 @@ class TestReplayAllStrategies:
 
     def test_replay_success(self, client, mock_trading_manager):
         trader = make_trader()
-        trader.send_request = AsyncMock(return_value={"success": True, "replayed_count": 3})
+        trader.send_request = AsyncMock(
+            return_value={"success": True, "replayed_count": 3, "skipped_count": 1}
+        )
         mock_trading_manager.get_trader = MagicMock(return_value=trader)
 
         resp = client.post(f"{BASE}/replay-all", params={"account_id": ACCOUNT})
@@ -593,6 +595,7 @@ class TestReplayAllStrategies:
         body = resp.json()
         assert body["code"] == 0
         assert body["data"]["replayed_count"] == 3
+        assert body["data"]["skipped_count"] == 1
         trader.send_request.assert_awaited_once_with("replay_all_strategies", {}, timeout=120.0)
 
     def test_replay_no_response(self, client, mock_trading_manager):

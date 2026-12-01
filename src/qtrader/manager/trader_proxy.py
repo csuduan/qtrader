@@ -1360,6 +1360,34 @@ class TraderProxy:
             logger.error("TraderProxy [{}] 清除策略信号请求失败: {!r}", self.account_id, e)
             return {"success": False, "message": f"请求失败: {e}"}
 
+    async def delete_strategy_signal(self, strategy_id: str, signal_id: str) -> dict[str, Any]:
+        """
+        删除单条策略信号
+
+        通过socket发送请求到远程Trader
+
+        Args:
+            strategy_id: 策略ID
+            signal_id: 信号ID
+
+        Returns:
+            操作结果
+        """
+        if not self.socket_client or not self.socket_client.is_connected():
+            logger.error(f"TraderProxy [{self.account_id}] 未连接到Trader，无法发送删除请求")
+            return {"success": False, "message": "未连接"}
+
+        try:
+            response = await self.socket_client.request(
+                "delete_strategy_signal",
+                {"strategy_id": strategy_id, "signal_id": signal_id},
+                timeout=10.0,
+            )
+            return response or {"success": False, "message": "无响应"}
+        except Exception as e:
+            logger.error("TraderProxy [{}] 删除策略信号请求失败: {!r}", self.account_id, e)
+            return {"success": False, "message": f"请求失败: {e}"}
+
     async def update_strategy_position(
         self, strategy_id: str, position: dict[str, Any]
     ) -> dict[str, Any]:

@@ -52,6 +52,7 @@ async def get_order_cmds_status(
                     offset=cmd.get("offset"),
                     limit_price=cmd.get("limit_price"),
                     source=cmd.get("source"),
+                    remark=cmd.get("remark"),
                     started_at=cmd.get("started_at"),
                     finished_at=cmd.get("finished_at"),
                     total_orders=cmd.get("total_orders", 0),

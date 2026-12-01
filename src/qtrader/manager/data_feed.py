@@ -30,6 +30,7 @@ from qtrader.utils.async_database import (
 from qtrader.utils.config_loader import AccountConfig, AppConfig, get_config_loader
 from qtrader.utils.db_url import build_async_db_url
 from qtrader.utils.logger import get_logger
+from qtrader.utils.params_loader import load_strategy_params
 
 logger = get_logger(__name__)
 
@@ -107,9 +108,14 @@ def collect_bar_subscriptions(
     for account_config in account_configs or []:
         if not account_config or not account_config.enabled:
             continue
-        for strategy in (account_config.strategies or {}).values():
-            if strategy.enabled and strategy.symbol:
-                subs[(strategy.symbol, strategy.bar)] = None
+        for strategy_id, strategy in (account_config.strategies or {}).items():
+            if not strategy.enabled:
+                continue
+            # symbol统一放params或params_file，文件型需按strategy_id解析CSV
+            params = strategy.params or load_strategy_params(strategy, strategy_id)
+            symbol = params.get("symbol")
+            if symbol:
+                subs[(symbol, strategy.bar)] = None
 
     if app_config and app_config.subs and app_config.subs.subscribe_bars:
         for item in app_config.subs.subscribe_bars:

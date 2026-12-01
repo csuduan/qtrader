@@ -29,9 +29,8 @@ IM：ASYM > +0.006 做多，ASYM < -0.008 做空；
 - 早盘窗口 09:31-11:30 ↔ 系统bar 09:30-11:29
 - 14:45 换仓时点 ↔ 14:44 bar 收盘
 
-信号状态持久化在 signals 表（每信号一行，按 account_id+signal_id 唯一），重启后恢复，
-旧版 system_params KV 信号自动迁移；"下一交易日到期"由每日策略重置（init）自然推进，
-周末/节假日自动顺延，无需交易日历。
+信号状态持久化在策略缓存文件（state_cache，按账户分目录），重启后恢复，
+"下一交易日到期"由每日策略重置（init）自然推进，周末/节假日自动顺延，无需交易日历。
 """
 
 import math
@@ -41,7 +40,7 @@ from typing import Any
 from pydantic import Field
 
 from qtrader.models.object import BarData
-from qtrader.trader.strategy.base_strategy import BaseParam, BaseStrategy, Signal
+from qtrader.trader.strategy.base_strategy import BaseParam, BaseStrategy, Signal, SignalStatus
 from qtrader.trader.strategy.indicator_mgr import IndicatorManager
 from qtrader.utils.config_loader import StrategyConfig
 from qtrader.utils.logger import get_logger
@@ -118,7 +117,7 @@ class AsymStrategy(BaseStrategy):
         self._signal_decided: bool = False
 
     async def init(self, trading_day: datetime) -> bool:
-        """策略初始化：重置当日状态并从数据库恢复信号（批次）"""
+        """策略初始化：重置当日状态并从策略缓存恢复信号（批次）"""
         logger.info(f"策略 [{self.strategy_id}] 初始化...")
         self.inited = True
         self._pending_cmds = []
@@ -149,7 +148,7 @@ class AsymStrategy(BaseStrategy):
                 "roll_time": ROLL_BAR.strftime("%H:%M"),
             },
         )
-        await self._load_signals()
+        self._load_signals()
 
         carried = self._carried_signals()
         if carried:
@@ -214,7 +213,7 @@ class AsymStrategy(BaseStrategy):
             self.indicator_mgr.record_bar(bar, digits=6, asym=self._current_asym())
 
             # 14:45换仓：同向零交易，反向/无信号退出结转批次并按需新建当日批次
-            # （回播enabled=False不动作，信号由数据库恢复）
+            # （回播enabled=False不动作，信号由策略缓存恢复）
             if self.enabled and bar_time >= ROLL_BAR:
                 await self._ensure_roll(bar)
         except Exception:
@@ -315,6 +314,7 @@ class AsymStrategy(BaseStrategy):
                 ),
             )
             self.signals.append(sig)
+            self.save_state()
             self.indicator_mgr.record_event(
                 bar.datetime.strftime("%H:%M"),
                 "ENTRY",
@@ -324,8 +324,8 @@ class AsymStrategy(BaseStrategy):
             )
             logger.info(f"策略 [{self.strategy_id}] 新建信号: {sig}")
 
-        # 1:N重试：已全部成交或有进行中指令则跳过，否则补发剩余手数
-        if sig.is_entry_done() or self._has_pending_signal_cmd(sig.signal_id):
+        # 1:N重试：建仓完成或有进行中指令则跳过，否则补发剩余手数
+        if sig.status != SignalStatus.ENTERING or self._has_pending_signal_cmd(sig.signal_id):
             return
         remaining = abs(sig.entry_volume) - sig.entry_filled_volume
         cmds = self._build_entry_cmds(sig, remaining)
@@ -358,7 +358,7 @@ class AsymStrategy(BaseStrategy):
                     )
                     sig.exit_date = today
                     sig.exit_reason = "无建仓成交"
-                    await self._save_signals()
+                    self.save_state()
                 continue
             if self._has_pending_signal_cmd(sig.signal_id):
                 continue
@@ -382,7 +382,7 @@ class AsymStrategy(BaseStrategy):
                 )
                 logger.info(f"策略 [{self.strategy_id}] 信号换仓退出: {sig}")
             cmds = self._build_exit_cmds(sig, remaining)
-            await self._save_signals()
+            self.save_state()
             await self.send_order_cmds(cmds)
 
     def _on_symbol_changed(self, old_symbol: str) -> None:
@@ -402,30 +402,3 @@ class AsymStrategy(BaseStrategy):
     def get_indicators(self) -> dict[str, Any] | None:
         """导出当日指标数据（指标走势图）"""
         return self.indicator_mgr.to_dict()
-
-    # ==================== 旧版持久化格式兼容（迁移用，其余见基类） ====================
-
-    def _signals_key(self) -> str:
-        return f"asym_batches.{self.strategy_id}"
-
-    def _signal_from_dict(self, d: dict[str, Any]) -> Signal:
-        """反序列化信号，兼容旧AsymBatch格式（side/volume/status字段）"""
-        if "signal_id" in d:
-            return Signal(**d)
-        volume = int(d.get("volume", 1))
-        sig = Signal(
-            signal_id=f"{self.strategy_id}.{d['entry_date']}.1",
-            symbol=d["symbol"],
-            entry_date=d["entry_date"],
-            entry_volume=int(d["side"]) * volume,
-            entry_price=float(d.get("entry_price", 0.0)),
-            entry_fill_price=float(d.get("entry_fill_price", 0.0)),
-            # 旧格式建仓即记录批次，视为已成交（避免迁移后重复开仓）
-            entry_filled_volume=volume,
-            exit_date=d.get("exit_date", ""),
-            exit_price=float(d.get("exit_price", 0.0)),
-            exit_fill_price=float(d.get("exit_fill_price", 0.0)),
-            exit_filled_volume=volume if d.get("status") == "CLOSED" else 0,
-        )
-        logger.info(f"策略 [{self.strategy_id}] 旧批次格式已迁移: {sig.signal_id}")
-        return sig

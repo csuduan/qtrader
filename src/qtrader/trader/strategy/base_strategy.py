@@ -4,13 +4,11 @@
 """
 
 import asyncio
-import json
 from datetime import datetime, time, timedelta
 from enum import Enum
 from typing import TYPE_CHECKING, Any, cast
 
 from pydantic import BaseModel, Field, computed_field
-from sqlalchemy import delete, select
 
 from qtrader.models.object import (
     BarData,
@@ -22,9 +20,8 @@ from qtrader.models.object import (
     TickData,
     TradeData,
 )
-from qtrader.models.po import SignalPo, SystemParamPo
 from qtrader.trader.order_cmd import OrderCmd
-from qtrader.utils.async_database import fetch_all, fetch_one, get_async_session
+from qtrader.trader.strategy import state_cache
 from qtrader.utils.config_loader import StrategyConfig
 from qtrader.utils.logger import get_logger
 
@@ -39,7 +36,7 @@ logger = get_logger(__name__)
 class BaseParam(BaseModel):
     """策略公共参数"""
 
-    symbol: str = Field(default="IM2603", title="合约代码")
+    symbol: str = Field(..., title="合约代码")
     bar_type: str = Field(default="M1", title="bar类型")
     volume: int = Field(default=1, title="目标手数")
     slip: float = Field(default=0, title="滑点")
@@ -153,14 +150,6 @@ class Signal(BaseModel):
             return SignalStatus.ENTERING
         return SignalStatus.HOLDING
 
-    def is_entry_done(self) -> bool:
-        """建仓是否已全部成交"""
-        return self.entry_filled_volume >= abs(self.entry_volume) > 0
-
-    def is_exit_done(self) -> bool:
-        """平仓是否已全部成交（未触发退出时视为未完成）"""
-        return bool(self.exit_date) and self.exit_filled_volume >= abs(self.entry_volume)
-
     def __str__(self) -> str:
         return (
             f"Signal(id={self.signal_id}, {self.symbol} vol={self.entry_volume}, "
@@ -168,6 +157,29 @@ class Signal(BaseModel):
             f"exit={self.exit_price}@{self.exit_date} {self.exit_time}, "
             f"exit_reason={self.exit_reason})"
         )
+
+
+# 缓存文件不写派生/行情字段：信号方向和状态由手数与成交派生，持仓浮盈和最新价由行情刷新
+_STATE_EXCLUDE: dict[str, Any] = {
+    "signals": {"__all__": {"side", "status"}},
+    "positions": {"__all__": {"last_price", "hold_profit_long", "hold_profit_short"}},
+}
+
+
+class StrategyState(BaseModel):
+    """策略缓存内容（每策略一个JSON文件）"""
+
+    version: int = state_cache.STATE_VERSION
+    account_id: str
+    strategy_id: str
+    updated_at: datetime
+    enabled: bool = True
+    opening_paused: bool = False
+    closing_paused: bool = False
+    # 生效参数（配置文件 + CSV + 热更新后的结果）
+    params: dict[str, Any] = Field(default_factory=dict)
+    signals: list[Signal] = Field(default_factory=list)
+    positions: list[PositionData] = Field(default_factory=list)
 
 
 class BaseStrategy:
@@ -179,10 +191,10 @@ class BaseStrategy:
         self.config: StrategyConfig = strategy_config
         # 策略ID
         self.strategy_id = strategy_id
-        # 合约代码
-        self.symbol: str = strategy_config.symbol
+        # 合约代码（占位，init时以params为准；params_file策略此刻params可能为空）
+        self.symbol: str = str(strategy_config.params.get("symbol") or "")
         # 目标手数
-        self.volume: int = strategy_config.volume
+        self.volume: int = int(strategy_config.params.get("volume") or 1)
         # k线类型
         self.bar_type: str = strategy_config.bar
 
@@ -202,19 +214,18 @@ class BaseStrategy:
 
         # 信号列表（一个策略可有多条信号，如ASYM批次叠仓）
         self.signals: list[Signal] = []
-        # 已落库信号ID（首次触发order_cmd或从DB恢复的信号才入库，其余为内存推演态）
-        self._persisted_signal_ids: set[str] = set()
 
         # 暂停状态
         self.opening_paused: bool = False
         self.closing_paused: bool = False
+        # 写入缓存的启用开关：只随显式启停变化，不含回播等内部临时停用
+        self._persisted_enabled: bool = True
+        # 启动时从缓存读出的持仓，待init解析出当前合约后由restore_positions恢复
+        self._restored_positions: list[PositionData] = []
 
         # 运行中信息
         self._pending_cmds: list[OrderCmd] = []
         self._hist_cmds: dict[str, OrderCmd] = {}
-
-        # 后台任务引用（防止fire-and-forget任务被GC回收）
-        self._bg_tasks: set[asyncio.Task[None]] = set()
 
     @property
     def signal(self) -> Signal | None:
@@ -252,7 +263,7 @@ class BaseStrategy:
 
     def init_positions(self, positions: list[PositionData]) -> None:
         """
-        初始化策略持仓（从数据库加载）
+        初始化策略持仓（从策略缓存恢复）
 
         Args:
             positions: 持仓列表
@@ -319,6 +330,15 @@ class BaseStrategy:
         """获取全部信号（含历史批次）"""
         return [s.model_dump() for s in self.signals]
 
+    def signal_net_volume(self) -> int:
+        """未了结信号净头寸（正多负空）：应与策略净持仓一致，不一致说明台账与持仓脱节"""
+        net = 0
+        for s in self.signals:
+            remaining = self._exit_remaining(s)
+            if remaining > 0:
+                net += s.side * remaining
+        return net
+
     def get_today_signals(self) -> list[dict[str, Any]]:
         """获取今日有效信号：未结束 + 已结束但退出日期是今日（详情页展示用，按入场时间倒序）"""
         today = self._today_str()
@@ -341,13 +361,16 @@ class BaseStrategy:
 
     def update_params(self, params: dict[str, Any]) -> None:
         """
-        更新策略参数（只更新内存，不写入文件）
+        更新策略参数（只更新内存并写入策略缓存，不写入配置文件）
         合约切换（换月）时同步合约代码、清理老合约状态并重新订阅行情；
         盘中切换后如需重建指标状态，需手动触发行情回播
 
         Args:
             params: 要更新的参数字典
         """
+        if self.param is None:
+            logger.warning(f"策略 [{self.strategy_id}] 参数未初始化，忽略更新: {params}")
+            return
         for key, value in params.items():
             if hasattr(self.param, key):
                 setattr(self.param, key, value)
@@ -357,6 +380,7 @@ class BaseStrategy:
                 logger.warning(f"策略 [{self.strategy_id}] 参数 {key} 不存在")
 
         self._sync_symbol_from_param()
+        self.save_state()
         logger.info(f"策略 [{self.strategy_id}] 参数已更新: {params}")
 
     def _sync_symbol_from_param(self) -> None:
@@ -383,7 +407,7 @@ class BaseStrategy:
 
     def update_signal(self, data: dict[str, Any]) -> None:
         """
-        更新策略信号（内存更新后异步落库signals表）
+        更新策略信号（内存更新后写入策略缓存）
 
         Args:
             data: 要更新的信号字典，带 signal_id 时定位对应信号，否则更新最新一条
@@ -397,8 +421,9 @@ class BaseStrategy:
                 logger.warning(f"策略 [{self.strategy_id}] 信号更新失败: 未找到信号 [{signal_id}]")
                 return
         if not sig:
-            self.signal = Signal()
-            sig = self.signal
+            # 无信号时按新增处理（走add_signal生成确定性signal_id，避免空白信号写入缓存时ID重复）
+            self.add_signal(data)
+            return
 
         # side 为派生的兼容字段：前端传 side(+可选无符号entry_volume) 时转为带符号手数
         side = data.pop("side", None)
@@ -426,14 +451,12 @@ class BaseStrategy:
                     value = time.fromisoformat(value) if value else None
                 setattr(sig, key, value)
 
-        # 手工维护的信号视为实盘信号，登记落库
-        self._persisted_signal_ids.add(sig.signal_id)
-        self._save_signals_bg()
+        self.save_state()
         logger.info(f"策略 [{self.strategy_id}] 信号已更新: side={sig.side}")
 
     def add_signal(self, data: dict[str, Any]) -> None:
         """
-        添加一条新信号（内存更新后随 update_signal 异步落库）
+        添加一条新信号（内存更新后随 update_signal 写入策略缓存）
 
         Args:
             data: 信号字段字典（无需 signal_id，自动生成）
@@ -453,14 +476,36 @@ class BaseStrategy:
         logger.info(f"策略 [{self.strategy_id}] 信号已添加: {sig.signal_id}")
 
     def clear_signal(self) -> None:
-        """清除策略信号（无信号状态），同步删除signals表记录（否则重启后复活）"""
+        """清除策略信号（无信号状态），同步写入策略缓存（否则重启后复活）"""
         if self.signal:
             logger.info(f"策略 [{self.strategy_id}] 信号已清除 (原信号: {self.signal})")
             self.signal = None
-            self._persisted_signal_ids.clear()
-            self._delete_signals_bg()
+            self.save_state()
         else:
             logger.debug(f"策略 [{self.strategy_id}] 无信号需要清除")
+
+    def delete_signal(self, signal_id: str) -> None:
+        """
+        删除单条信号（内存移除后同步写入策略缓存）
+
+        未了结信号允许删除：持仓归因随记录消失，策略净持仓与信号净头寸
+        出现脱节（列表黄标提示），由人工核对处理；
+        有在途指令的信号禁止删除——成交回报按signal_id路由，删除后回报无处回填
+
+        Args:
+            signal_id: 要删除的信号ID
+
+        Raises:
+            ValueError: 信号不存在或有在途指令
+        """
+        sig = next((s for s in self.signals if s.signal_id == signal_id), None)
+        if sig is None:
+            raise ValueError(f"信号不存在: {signal_id}")
+        if self._has_pending_signal_cmd(signal_id):
+            raise ValueError("该信号有进行中的报单指令，无法删除")
+        self.signals.remove(sig)
+        self.save_state()
+        logger.info(f"策略 [{self.strategy_id}] 信号已删除: {sig}")
 
     # ==================== 信号执行引擎（台账制，锁仓交易） ====================
 
@@ -522,6 +567,7 @@ class BaseStrategy:
         跳过激活直接开仓（锁对子留待今仓清零后的入场再消耗）。
         """
         direction = Direction.BUY if sig.side == 1 else Direction.SELL
+        side_text = "多头" if sig.side == 1 else "空头"
         close_vol = 0
         if self._lock_enabled():
             td = self._account_td_volume(sig.symbol, closing_long=(sig.side == -1))
@@ -551,6 +597,7 @@ class BaseStrategy:
                     volume=close_vol,
                     price=0,
                     signal_id=sig.signal_id,
+                    remark=f"信号：开{side_text}(锁仓)",
                 )
             )
         if remaining - close_vol > 0:
@@ -562,6 +609,7 @@ class BaseStrategy:
                     volume=remaining - close_vol,
                     price=0,
                     signal_id=sig.signal_id,
+                    remark=f"信号：开{side_text}",
                 )
             )
         return cmds
@@ -576,6 +624,7 @@ class BaseStrategy:
         平多与开空同为SELL、平空与开多同为BUY，仅开平标志不同。
         """
         direction = Direction.SELL if sig.side == 1 else Direction.BUY
+        side_text = "多头" if sig.side == 1 else "空头"
         offset = Offset.CLOSE
         if self._lock_enabled():
             td = self._account_td_volume(sig.symbol, closing_long=(sig.side == 1))
@@ -585,6 +634,7 @@ class BaseStrategy:
                     f"策略 [{self.strategy_id}] 锁仓退出: {sig.signal_id} "
                     f"反向开仓{remaining}手代替平仓（账户今仓{td}）"
                 )
+        remark = f"信号：平{side_text}" + ("(锁仓)" if offset == Offset.OPEN else "")
         return [
             OrderCmd(
                 symbol=sig.symbol,
@@ -593,161 +643,106 @@ class BaseStrategy:
                 volume=remaining,
                 price=0,
                 signal_id=sig.signal_id,
+                remark=remark,
             )
         ]
 
-    # ==================== 信号持久化（signals表 + 旧版KV迁移） ====================
-
-    def _signals_key(self) -> str:
-        """旧版KV迁移读取用的key（子类可覆盖为历史key）"""
-        return f"strategy_signals.{self.strategy_id}"
+    # ==================== 策略缓存（state_cache） ====================
 
     def _account_id(self) -> str | None:
         if self.strategy_manager and self.strategy_manager.trading_engine:
             return self.strategy_manager.trading_engine.account_id
         return None
 
-    @staticmethod
-    def _po_to_signal(row: SignalPo) -> Signal:
-        """signals表行 → Signal"""
-        return Signal(
-            signal_id=row.signal_id,
-            symbol=row.symbol,
-            entry_date=row.entry_date,
-            entry_time=row.entry_time,
-            entry_volume=row.entry_volume,
-            entry_price=row.entry_price,
-            entry_reason=row.entry_reason,
-            entry_fill_price=row.entry_fill_price,
-            entry_filled_volume=row.entry_filled_volume,
-            exit_date=row.exit_date,
-            exit_time=row.exit_time,
-            exit_price=row.exit_price,
-            exit_reason=row.exit_reason,
-            exit_fill_price=row.exit_fill_price,
-            exit_filled_volume=row.exit_filled_volume,
+    def _load_state(self) -> StrategyState | None:
+        """读取并校验策略缓存；无缓存或缓存不可用返回None"""
+        account_id = self._account_id()
+        if not account_id:
+            return None
+        data = state_cache.load_state(account_id, self.strategy_id)
+        if data is None:
+            return None
+        try:
+            return StrategyState.model_validate(data)
+        except Exception:
+            logger.exception("策略 [{}] 策略缓存内容无效，忽略", self.strategy_id)
+            return None
+
+    def restore_config(self) -> bool:
+        """
+        从缓存恢复策略配置与启停状态（生效参数、启用开关、停开停平）
+
+        Returns:
+            bool: 是否恢复成功（False表示无缓存，由调用方按配置文件加载）
+        """
+        state = self._load_state()
+        # 无参数的缓存不可用（如参数缺失时启动写入的空缓存），回退到配置文件加载
+        if state is None or not state.params:
+            return False
+        self.config.params.update(state.params)
+        self.enabled = state.enabled
+        self._persisted_enabled = state.enabled
+        self.opening_paused = state.opening_paused
+        self.closing_paused = state.closing_paused
+        self._restored_positions = list(state.positions)
+        logger.info(
+            f"策略 [{self.strategy_id}] 已从缓存恢复配置: 启用={self.enabled} "
+            f"停开={self.opening_paused} 停平={self.closing_paused}"
         )
+        return True
 
-    @staticmethod
-    def _signal_values(sig: Signal) -> dict[str, Any]:
-        """Signal → signals表字段值（side/status为派生字段，不落库）"""
-        return sig.model_dump(exclude={"side", "status"})
+    def restore_positions(self) -> None:
+        """
+        从缓存恢复策略持仓（需在init解析出当前合约之后调用，才能识别遗留合约）
 
-    def _signal_from_dict(self, d: dict[str, Any]) -> Signal:
-        """旧版KV信号反序列化（子类可重写兼容历史格式）"""
-        return Signal(**d)
+        持仓取自restore_config读到的缓存而非重读文件：init过程中如有写缓存，
+        此时内存还没有持仓，重读会拿到被清空的持仓
+        """
+        positions, self._restored_positions = self._restored_positions, []
+        self.init_positions(positions)
 
-    def _parse_payload(self, raw: str) -> list[Signal]:
-        """解析旧版KV内容中的信号（兼容纯列表与dict格式），仅用于迁移"""
-        payload = json.loads(raw)
-        if isinstance(payload, list):
-            return [self._signal_from_dict(d) for d in payload]
-        return [self._signal_from_dict(d) for d in payload.get("signals", [])]
-
-    def _signal_filter(self, account_id: str) -> tuple[Any, Any]:
-        """本策略信号的过滤条件（查询/删除共用）"""
-        return (
-            SignalPo.account_id == account_id,
-            SignalPo.strategy_id == self.strategy_id,
-        )
-
-    def _signal_stmt(self, account_id: str) -> Any:
-        return select(SignalPo).filter(*self._signal_filter(account_id))
-
-    async def _load_signals(self) -> None:
-        """从signals表恢复信号；表空时回退旧版KV并迁移"""
+    def _load_signals(self) -> None:
+        """从策略缓存恢复有效信号"""
         self.signals = []
-        self._persisted_signal_ids = set()
+        state = self._load_state()
+        if state is None:
+            return
+        self.signals = list(state.signals)
+        if self.signals:
+            open_count = sum(1 for s in self.signals if s.status != SignalStatus.FINISHED)
+            logger.info(
+                f"策略 [{self.strategy_id}] 恢复信号 {len(self.signals)} 条（未了结 {open_count}）"
+            )
+
+    def _effective_signals(self) -> list[Signal]:
+        """需缓存的有效信号：未完结或完结日期为今天"""
+        today = self._today_str()
+        return [
+            s for s in self.signals if s.status != SignalStatus.FINISHED or s.exit_date == today
+        ]
+
+    def save_state(self) -> None:
+        """写入策略缓存（配置、启停、停开停平、有效信号、策略持仓）"""
         account_id = self._account_id()
         if not account_id:
             return
         try:
-            async with get_async_session() as session:
-                rows = await fetch_all(session, self._signal_stmt(account_id))
-                self.signals = [self._po_to_signal(r) for r in rows]
-                kv = await fetch_one(
-                    session,
-                    select(SystemParamPo).filter(
-                        SystemParamPo.account_id == account_id,
-                        SystemParamPo.param_key == self._signals_key(),
-                    ),
-                )
-                legacy = self._parse_payload(kv.param_value) if kv and kv.param_value else []
-            migrated = not self.signals and bool(legacy)
-            if migrated:
-                self.signals = legacy
-                self._persisted_signal_ids.update(s.signal_id for s in legacy)
-                await self._save_signals()
-                logger.info(f"策略 [{self.strategy_id}] 信号已从KV迁移至signals表")
-            else:
-                self._persisted_signal_ids.update(s.signal_id for s in self.signals)
-            if self.signals:
-                open_count = sum(1 for s in self.signals if not s.is_exit_done())
-                logger.info(
-                    f"策略 [{self.strategy_id}] 恢复信号 {len(self.signals)} 条（未了结 {open_count}）"
-                )
+            state = StrategyState(
+                account_id=account_id,
+                strategy_id=self.strategy_id,
+                updated_at=datetime.now(),
+                enabled=self._persisted_enabled,
+                opening_paused=self.opening_paused,
+                closing_paused=self.closing_paused,
+                params=self.config.params,
+                signals=self._effective_signals(),
+                positions=[p for p in self._positions.values() if p.total_pos > 0],
+            )
+            state_cache.save_state(
+                account_id, self.strategy_id, state.model_dump(mode="json", exclude=_STATE_EXCLUDE)
+            )
         except Exception:
-            logger.exception("策略 [{}] 加载信号失败", self.strategy_id)
-
-    async def _save_signals(self) -> None:
-        """持久化信号到signals表（按signal_id更新或插入；未触发过报单的推演信号不落库）"""
-        account_id = self._account_id()
-        if not account_id:
-            return
-        try:
-            async with get_async_session() as session:
-                rows = await fetch_all(session, self._signal_stmt(account_id))
-                existing = {r.signal_id: r for r in rows}
-                for sig in self.signals:
-                    if sig.signal_id not in self._persisted_signal_ids:
-                        # 未触发过order_cmd的推演信号（回播重建等）不落库
-                        continue
-                    values = self._signal_values(sig)
-                    row = existing.get(sig.signal_id)
-                    if row:
-                        for key, value in values.items():
-                            setattr(row, key, value)
-                    else:
-                        session.add(
-                            SignalPo(
-                                account_id=account_id,
-                                strategy_id=self.strategy_id,
-                                **values,
-                            )
-                        )
-        except Exception:
-            logger.exception("策略 [{}] 保存信号失败", self.strategy_id)
-
-    def _save_signals_bg(self) -> None:
-        """后台异步保存信号（供同步回调使用）"""
-        try:
-            loop = asyncio.get_running_loop()
-            task = loop.create_task(self._save_signals())
-            self._bg_tasks.add(task)
-            task.add_done_callback(self._bg_tasks.discard)
-        except RuntimeError:
-            logger.warning(f"策略 [{self.strategy_id}] 无事件循环，跳过信号保存")
-
-    async def _delete_signals(self) -> None:
-        """删除本策略全部信号记录（clear_signal用，upsert删不掉消失的行）"""
-        account_id = self._account_id()
-        if not account_id:
-            return
-        try:
-            async with get_async_session() as session:
-                await session.execute(delete(SignalPo).filter(*self._signal_filter(account_id)))
-        except Exception:
-            logger.exception("策略 [{}] 删除信号记录失败", self.strategy_id)
-
-    def _delete_signals_bg(self) -> None:
-        """后台异步删除信号记录（供同步回调使用）"""
-        try:
-            loop = asyncio.get_running_loop()
-            task = loop.create_task(self._delete_signals())
-            self._bg_tasks.add(task)
-            task.add_done_callback(self._bg_tasks.discard)
-        except RuntimeError:
-            logger.warning(f"策略 [{self.strategy_id}] 无事件循环，跳过信号删除")
+            logger.exception("策略 [{}] 写入策略缓存失败", self.strategy_id)
 
     # ==================== 持仓管理（支持多合约）====================
 
@@ -797,29 +792,6 @@ class BaseStrategy:
             dict[str, PositionData]: {symbol -> position}
         """
         return self._positions.copy()
-
-    def save_positions(self) -> None:
-        """保存持仓到数据库（异步保存，不阻塞交易主循环）"""
-        if not self.strategy_manager:
-            return
-        # 快照拷贝：落库期间持仓对象可能被后续回调修改
-        positions = [p.model_copy() for p in self._positions.values() if p.total_pos > 0]
-        if not positions:
-            return
-        try:
-            loop = asyncio.get_running_loop()
-            task = loop.create_task(self._save_positions_async(positions))
-            self._bg_tasks.add(task)
-            task.add_done_callback(self._bg_tasks.discard)
-        except RuntimeError:
-            # 无事件循环（如脚本直接调用），跳过并提示
-            logger.warning(f"策略 [{self.strategy_id}] 无事件循环，跳过持仓保存")
-
-    async def _save_positions_async(self, positions: list[PositionData]) -> None:
-        if self.strategy_manager is None:
-            return
-        for position in positions:
-            await self.strategy_manager.save_strategy_position(position)
 
     async def execute_signals(self) -> None:
         """
@@ -871,6 +843,7 @@ class BaseStrategy:
                         direction=Direction.SELL,
                         volume=position.pos_long,
                         price=0,
+                        remark="换月：平多头",
                     )
                 )
             if position.pos_short > 0:
@@ -881,6 +854,7 @@ class BaseStrategy:
                         direction=Direction.BUY,
                         volume=position.pos_short,
                         price=0,
+                        remark="换月：平空头",
                     )
                 )
             if cmds:
@@ -941,14 +915,15 @@ class BaseStrategy:
                 f"空={position.pos_short}({position.pos_short_td or 0}/{position.pos_short_yd or 0})"
             )
 
-            # 保存到数据库
-            self.save_positions()
+            # 同步写入策略缓存
+            self.save_state()
 
         if cmd.finish_reason and "报单被拒" in cmd.finish_reason:
             if cmd.offset == Offset.OPEN:
                 self.opening_paused = True
             elif cmd.offset == Offset.CLOSE:
                 self.closing_paused = True
+            self.save_state()
 
         # 信号成交回填（按signal_id路由，一对多场景累计各cmd成交）
         if cmd.signal_id and cmd.filled_volume > 0:
@@ -988,7 +963,7 @@ class BaseStrategy:
 
     def _on_signal_fill(self, sig: Signal, cmd: OrderCmd) -> None:
         """信号成交回填钩子：持久化信号台账（子类可重写追加逻辑）"""
-        self._save_signals_bg()
+        self.save_state()
 
     def get_trading_status(self) -> str:
         """是否正在交易中(开仓中，平仓中)"""
@@ -1005,43 +980,24 @@ class BaseStrategy:
             return f"平仓中({close_count})"
         return ""
 
-    def enable(self, status: bool = True) -> bool:
-        """启用策略"""
-        self.enabled = status
-        logger.info(f"策略 [{self.strategy_id}] 启用" if status else "禁用")
-        return True
-
-    def calc_position_profit(self, symbol: str, last_price: float, multiple: int = 1) -> float:
+    def enable(self, status: bool = True, *, persist: bool = True) -> bool:
         """
-        计算指定合约的持仓盈亏（查询时使用，不保存到持仓对象）
+        启用/停用策略
 
         Args:
-            symbol: 合约代码
-            last_price: 最新价格
-            multiple: 合约乘数，默认为1
+            status: True启用，False停用
+            persist: 是否写入策略缓存；回播等内部临时停用传False，重启后不保留该状态
 
         Returns:
-            持仓盈亏金额
+            bool: 是否成功
         """
-        position = self._positions.get(symbol)
-        if not position or last_price <= 0 or multiple <= 0:
-            return 0.0
-
-        # 计算多头持仓盈亏
-        long_profit = 0.0
-        if position.pos_long > 0 and (position.hold_price_long or 0) > 0:
-            long_profit = (
-                (last_price - (position.hold_price_long or 0)) * position.pos_long * multiple
-            )
-
-        # 计算空头持仓盈亏
-        short_profit = 0.0
-        if position.pos_short > 0 and (position.hold_price_short or 0) > 0:
-            short_profit = (
-                ((position.hold_price_short or 0) - last_price) * position.pos_short * multiple
-            )
-
-        return long_profit + short_profit
+        self.enabled = status
+        if persist:
+            self._persisted_enabled = status
+        logger.info(f"策略 [{self.strategy_id}] 启用" if status else "禁用")
+        if persist:
+            self.save_state()
+        return True
 
     # ==================== 事件回调（异步版本）====================
     async def on_tick(self, tick: TickData) -> None:
@@ -1089,43 +1045,10 @@ class BaseStrategy:
                 logger.error(f"策略 [{self.strategy_id}] 的 strategy_manager 未初始化")
                 return
             await self.strategy_manager.send_order_cmd(self.strategy_id, cmd)
-            self._persist_signal_on_cmd(cmd.signal_id)
-
-    def _persist_signal_on_cmd(self, signal_id: str) -> None:
-        """信号首次触发order_cmd：登记落库并持久化（只有触发过报单的信号才入库，
-        回播推演出但零发单的信号不落库，重启后由回播重新推演）"""
-        if not signal_id or signal_id in self._persisted_signal_ids:
-            return
-        if not any(s.signal_id == signal_id for s in self.signals):
-            return
-        self._persisted_signal_ids.add(signal_id)
-        logger.info(f"策略 [{self.strategy_id}] 信号触发报单落库: {signal_id}")
-        self._save_signals_bg()
-
-    async def _cancel_pending_cmds(self) -> None:
-        """取消所有进行中的指令"""
-        if self.strategy_manager is None:
-            return
-        for cmd in list(self._pending_cmds):
-            if not cmd.is_finished:
-                await self.strategy_manager.cancel_order_cmd(self.strategy_id, cmd)
-        self._pending_cmds.clear()
-
-    def _has_pending_cmd(self) -> bool:
-        """是否有进行中的指令"""
-        return any(not cmd.is_finished for cmd in self._pending_cmds)
 
     def _has_pending_signal_cmd(self, signal_id: str) -> bool:
         """指定信号是否有进行中的指令（1:N重试的幂等保护）"""
         return any(cmd.signal_id == signal_id and not cmd.is_finished for cmd in self._pending_cmds)
-
-    def _has_pending_open_cmd(self) -> bool:
-        """是否有进行中的开仓指令"""
-        return any(not cmd.is_finished and cmd.offset == Offset.OPEN for cmd in self._pending_cmds)
-
-    def _has_pending_close_cmd(self) -> bool:
-        """是否有进行中的平仓指令"""
-        return any(not cmd.is_finished and cmd.offset == Offset.CLOSE for cmd in self._pending_cmds)
 
     async def cancel_order_cmd(self, order_cmd: OrderCmd) -> None:
         """取消报单指令"""
@@ -1144,6 +1067,7 @@ class BaseStrategy:
         self.opening_paused = paused
         status = "暂停" if paused else "恢复"
         logger.info(f"策略 [{self.strategy_id}] 开仓已{status}")
+        self.save_state()
 
     def set_closing_paused(self, paused: bool) -> None:
         """
@@ -1155,3 +1079,4 @@ class BaseStrategy:
         self.closing_paused = paused
         status = "暂停" if paused else "恢复"
         logger.info(f"策略 [{self.strategy_id}] 平仓已{status}")
+        self.save_state()

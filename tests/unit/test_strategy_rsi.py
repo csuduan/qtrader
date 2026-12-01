@@ -9,12 +9,11 @@ import asyncio
 import math
 from collections import deque
 from datetime import datetime, time, timedelta
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import MagicMock
 
 import pytest
 
-from qtrader.models.object import BarData, Direction, Offset
-from qtrader.trader.order_cmd import OrderCmd
+from qtrader.models.object import BarData
 from qtrader.trader.strategy.base_strategy import Signal
 from qtrader.trader.strategy.strategy_rsi import (
     RsiParam,
@@ -50,8 +49,6 @@ def make_bar(
 @pytest.fixture
 def strategy() -> RsiStrategy:
     config = MagicMock()
-    config.symbol = "IM2603"
-    config.volume = 1
     config.bar = "M1"
     config.params = {
         "symbol": "IM2603",
@@ -286,9 +283,6 @@ def strategy_config() -> StrategyConfig:
     return StrategyConfig(
         enabled=True,
         type="rsi_strategy",
-        symbol="IM2609",
-        exchange="CFFEX",
-        volume=1,
         bar="M1",
         params={"symbol": "IM2609", "volume": 1},
     )
@@ -366,8 +360,6 @@ HV_TRADING_DAY = datetime(2026, 11, 23)  # 周一
 def hv_strategy() -> RsiStrategy:
     """高波模式（mode=1）AM行策略，IM品种，止损1.5%"""
     config = MagicMock()
-    config.symbol = "IM2612"
-    config.volume = 1
     config.bar = "M1"
     config.params = {
         "symbol": "IM2612",
@@ -430,7 +422,7 @@ def feed_first_15_min(
 
 @pytest.mark.unit
 class TestSignalPersistence:
-    """信号落库规则：新建信号仅内存态，首次触发order_cmd时登记落库"""
+    """信号缓存规则：信号创建/更新即写入策略缓存（无order_cmd门槛）"""
 
     @staticmethod
     def _feed_signal(strategy: RsiStrategy) -> None:
@@ -439,72 +431,26 @@ class TestSignalPersistence:
         closes = [4705.0 + i for i in range(14)] + [4720.0]
         feed_first_15_min(strategy, 4710.0, closes)
 
-    def test_replay_signal_not_persisted(self, hv_strategy: RsiStrategy) -> None:
-        """回播（enabled=False，replay_strategy直接调on_bar）产生的信号不登记落库"""
-        hv_strategy.enabled = False
-        self._feed_signal(hv_strategy)
-
-        assert hv_strategy.signal is not None
-        assert hv_strategy.signal.signal_id not in hv_strategy._persisted_signal_ids
-
-    def test_creation_does_not_save(self, hv_strategy: RsiStrategy, monkeypatch) -> None:
-        """信号创建不触发落库（只有触发过order_cmd的信号才落库）"""
+    def test_creation_saves(self, hv_strategy: RsiStrategy, monkeypatch) -> None:
+        """信号创建即写缓存"""
         saved = []
-        monkeypatch.setattr(hv_strategy, "_save_signals_bg", lambda: saved.append(1))
+        monkeypatch.setattr(hv_strategy, "save_state", lambda: saved.append(1))
 
         self._feed_signal(hv_strategy)
 
         assert hv_strategy.signal is not None
-        assert not saved
-
-    def test_persist_on_order_cmd_dispatch(
-        self, hv_strategy: RsiStrategy, monkeypatch
-    ) -> None:
-        """首次发出带signal_id的指令：信号登记落库"""
-        self._feed_signal(hv_strategy)
-        assert hv_strategy.signal is not None
-        saved = []
-        monkeypatch.setattr(hv_strategy, "_save_signals_bg", lambda: saved.append(1))
-        hv_strategy.strategy_manager = AsyncMock()
-
-        cmd = OrderCmd(
-            symbol=hv_strategy.symbol,
-            direction=Direction.BUY,
-            offset=Offset.OPEN,
-            volume=1,
-            signal_id=hv_strategy.signal.signal_id,
-        )
-        asyncio.run(hv_strategy.send_order_cmds([cmd]))
-
-        assert hv_strategy.signal.signal_id in hv_strategy._persisted_signal_ids
         assert saved
 
-    def test_persist_idempotent(self, hv_strategy: RsiStrategy, monkeypatch) -> None:
-        """已落库信号再次发单不重复落库；无signal_id的指令不触发落库"""
-        self._feed_signal(hv_strategy)
-        assert hv_strategy.signal is not None
+    def test_replay_signal_cached(self, hv_strategy: RsiStrategy, monkeypatch) -> None:
+        """回播（enabled=False，replay_strategy直接调on_bar）产生的信号同样写缓存"""
+        hv_strategy.enabled = False
         saved = []
-        monkeypatch.setattr(hv_strategy, "_save_signals_bg", lambda: saved.append(1))
-        hv_strategy.strategy_manager = AsyncMock()
+        monkeypatch.setattr(hv_strategy, "save_state", lambda: saved.append(1))
 
-        cmd = OrderCmd(
-            symbol=hv_strategy.symbol,
-            direction=Direction.BUY,
-            offset=Offset.OPEN,
-            volume=1,
-            signal_id=hv_strategy.signal.signal_id,
-        )
-        asyncio.run(hv_strategy.send_order_cmds([cmd]))
-        asyncio.run(hv_strategy.send_order_cmds([cmd]))
-        cmd_no_sig = OrderCmd(
-            symbol=hv_strategy.symbol,
-            direction=Direction.BUY,
-            offset=Offset.OPEN,
-            volume=1,
-        )
-        asyncio.run(hv_strategy.send_order_cmds([cmd_no_sig]))
+        self._feed_signal(hv_strategy)
 
-        assert len(saved) == 1
+        assert hv_strategy.signal is not None
+        assert saved
 
 
 @pytest.mark.unit
@@ -676,11 +622,11 @@ class TestHvParams:
     """高波模式参数加载"""
 
     def test_mode_string_coerced_by_pydantic(self) -> None:
-        param = RsiParam(mode="1")
+        param = RsiParam(symbol="IM2603", mode="1")
         assert param.mode == 1
 
     def test_mode_default_zero(self) -> None:
-        assert RsiParam().mode == 0
+        assert RsiParam(symbol="IM2603").mode == 0
 
     def test_update_params_mode_string_converted(self, hv_strategy: RsiStrategy) -> None:
         hv_strategy.update_params({"mode": "0"})

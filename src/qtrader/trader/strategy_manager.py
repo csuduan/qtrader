@@ -3,13 +3,10 @@
 负责策略实例化、启动/停止管理、事件路由、参数加载
 """
 
-import csv
-import os
 from datetime import datetime, timedelta
 from typing import Any, Optional
 
 import pandas as pd
-from cachetools import TTLCache
 
 from qtrader.app_context import get_app_context
 from qtrader.models.object import (
@@ -20,84 +17,19 @@ from qtrader.models.object import (
     TickData,
     TradeData,
 )
-from qtrader.trader.dao.position_dao import StrategyPositionService
 from qtrader.trader.order_cmd import OrderCmd
 from qtrader.trader.strategy.base_strategy import BaseStrategy
 from qtrader.trader.trading_engine import TradingEngine
 from qtrader.utils.async_event_engine import AsyncEventEngine, EventTypes
 from qtrader.utils.bar_generator import MultiSymbolBarGenerator
-from qtrader.utils.config_loader import StrategyConfig, get_config_loader
+from qtrader.utils.config_loader import StrategyConfig
 from qtrader.utils.logger import get_logger
+from qtrader.utils.params_loader import load_strategy_params
 
 ctx = get_app_context()
 
 
 logger = get_logger(__name__)
-
-# 全局CSV缓存：TTLCache，默认1分钟过期，最多存储100个文件
-_csv_cache: TTLCache[str, dict[str, dict[str, str]]] = TTLCache(maxsize=100, ttl=60)
-
-
-def load_csv_file(csv_path: str) -> dict[str, dict[str, str]]:
-    """加载CSV文件到缓存（使用TTLCache自动过期）"""
-    if csv_path in _csv_cache:
-        cached: dict[str, dict[str, str]] = _csv_cache[csv_path]
-        return cached
-
-    result = {}
-    try:
-        with open(csv_path, encoding="utf-8") as f:
-            reader = csv.DictReader(f)
-            for row in reader:
-                strategy_id = row.get("strategy_id", "")
-                if strategy_id:
-                    result[strategy_id] = row
-        _csv_cache[csv_path] = result
-        logger.info(f"加载CSV参数文件: {csv_path}, 共 {len(result)} 个策略")
-        return result
-    except FileNotFoundError:
-        logger.warning(f"参数文件不存在: {csv_path}")
-        return {}
-    except Exception:
-        logger.exception("加载CSV参数失败")
-        return {}
-
-
-def load_strategy_params(config: StrategyConfig, strategy_id: str) -> dict[str, Any]:
-    """
-    加载策略参数
-
-    Args:
-        config: 策略配置对象
-        strategy_id: 策略ID
-
-    Returns:
-        dict: 合并后的策略参数
-    """
-    # 从YAML配置复制参数
-    params = {}
-    params_file = config.params_file
-    if not params_file:
-        return {}
-
-    # 处理变量替换（如 {date} 替换为当前日期YYYYMMDD）
-    today_str = datetime.now().strftime("%Y%m%d")
-    params_file = params_file.replace("{date}", today_str)
-
-    # 构建完整路径
-    app_config = get_config_loader()._load_app_config()
-    csv_path = os.path.join(app_config.paths.params, params_file)
-
-    # 加载CSV参数（使用TTLCache自动过期，默认5分钟）
-    csv_data = load_csv_file(csv_path)
-    csv_params = csv_data.get(strategy_id, {})
-    if not csv_params:
-        return {}
-
-    # CSV参数直接覆盖
-    params.update({key: value for key, value in csv_params.items() if value})
-    config.params = params
-    return params
 
 
 class StrategyManager:
@@ -118,9 +50,6 @@ class StrategyManager:
         # 策略bar订阅映射 (symbol -> {strategy_id -> [interval_str]})
         self._strategy_bar_subscriptions: dict[str, dict[str, list[str]]] = {}
 
-        # 持仓持久化服务
-        self._position_service = StrategyPositionService()
-
     async def start(self) -> bool:
         """
         启动策略管理器
@@ -134,9 +63,6 @@ class StrategyManager:
             await self._load_strategies()
             # 注册事件到 AsyncEventEngine
             self._register_events()
-            # 启动所有策略
-            for strategy in self.strategies.values():
-                strategy.enable()
             logger.info("策略管理器初始化完成")
             return True
 
@@ -145,12 +71,9 @@ class StrategyManager:
             return False
 
     async def _load_strategies(self) -> None:
-        """从配置加载并实例化策略"""
+        """从配置加载并实例化策略（优先从策略缓存恢复，无缓存按配置文件初始化）"""
         from qtrader.trader.strategy import get_strategy_class
 
-        # 获取账户ID
-        config = ctx.get_config()
-        account_id = config.account_id if config else ""
         for name, config in self.strategies_configs.items():
             if not config.enabled:
                 logger.info(f"策略 {name} 未启用，跳过")
@@ -167,27 +90,42 @@ class StrategyManager:
                 strategy.trading_engine = self.trading_engine
                 self.strategies[name] = strategy
 
-                # 初始化策略
-                await self.init_strategy(strategy)
-
-                # 从数据库加载策略持仓
-                positions = await self._position_service.load_positions(account_id, name)
-                if positions:
-                    strategy.init_positions(positions)
-                    logger.info(f"策略 {name} 加载了 {len(positions)} 个合约的持仓")
+                # 初始化策略（缓存恢复成功则不再重读配置文件，init内从缓存恢复信号）
+                restored = strategy.restore_config()
+                inited = await self.init_strategy(strategy, reload_params=not restored)
+                strategy.restore_positions()
+                # init失败（如参数缺失）不写缓存，避免空状态覆盖有效缓存
+                if inited:
+                    strategy.save_state()
 
                 logger.info(f"添加策略: {name}")
             except Exception:
                 logger.exception("创建策略 {} 失败", name)
 
-    async def init_strategy(self, strategy: BaseStrategy) -> None:
-        """初始化策略"""
-        if strategy:
-            # 重新加载参数
+    def flush_strategies(self) -> None:
+        """强制刷新所有策略的缓存（进程退出前调用）"""
+        for strategy in self.strategies.values():
+            strategy.save_state()
+
+    async def init_strategy(self, strategy: BaseStrategy, reload_params: bool = True) -> bool:
+        """
+        初始化策略（不写策略缓存，由调用方在持仓恢复后写入）
+
+        Args:
+            strategy: 策略实例
+            reload_params: 是否从配置文件（yaml/CSV）重新加载参数
+
+        Returns:
+            bool: 策略init是否成功
+        """
+        if not strategy:
+            return False
+        if reload_params:
             load_strategy_params(strategy.config, strategy.strategy_id)
-            await strategy.init(self.trading_engine.trading_day)
-            # 换月后合约可能已切换，确保新合约行情已订阅
-            self.ensure_symbol_subscription(strategy)
+        inited = await strategy.init(self.trading_engine.trading_day)
+        # 换月后合约可能已切换，确保新合约行情已订阅
+        self.ensure_symbol_subscription(strategy)
+        return inited
 
     def ensure_symbol_subscription(self, strategy: BaseStrategy) -> None:
         """
@@ -342,10 +280,11 @@ class StrategyManager:
         return True
 
     async def reset_strategies(self) -> None:
-        """重置所有策略状态"""
+        """重置所有策略状态（按配置文件重载参数后写入策略缓存，重启不回退）"""
         _ = self.trading_engine.trading_day
         for strategy in self.strategies.values():
-            await self.init_strategy(strategy)
+            if await self.init_strategy(strategy):
+                strategy.save_state()
 
     def settle_positions(self) -> None:
         """结算所有持仓"""
@@ -413,27 +352,6 @@ class StrategyManager:
                     return p
         return None
 
-    # ==================== 策略持仓管理 ====================
-
-    async def save_strategy_position(self, position: "PositionData") -> bool:
-        """
-        保存策略持仓到数据库
-
-        Args:
-            position: 策略持仓对象
-
-        Returns:
-            bool: 是否成功
-        """
-        try:
-            account_id = self.trading_engine.account_id if self.trading_engine else None
-            if account_id:
-                position.extras["account_id"] = account_id
-            return await self._position_service.save_position(position)
-        except Exception:
-            logger.exception("保存策略持仓失败")
-            return False
-
     async def cancel_order(self, strategy_id: str, order_id: str) -> bool:
         """
         撤单 - 通过 TradingEngine（异步版本）
@@ -468,7 +386,7 @@ class StrategyManager:
 
     async def replay_strategy(self, strategy: BaseStrategy) -> bool:
         """
-        回播当日策略行情
+        回播当日策略行情（仅回播启用中的策略，停用的策略跳过且保持停用）
         流程：
         1. 暂停策略交易，暂停接收实时tick、bar推送
         2. 执行策略初始化方法
@@ -478,21 +396,25 @@ class StrategyManager:
         6. 恢复策略交易，接收实时tick、bar推送
 
         Args:
-            strategy_id: 策略ID
+            strategy: 要回播的策略
 
         Returns:
-            bool: 回播是否成功
+            bool: 回播是否成功（停用策略跳过，返回False）
         """
         from datetime import timedelta
 
         strategy_id = strategy.strategy_id
         # 获取当前交易日期
         trading_date = self.trading_engine.trading_day
+        # 停用的策略不回播：回播靠enable(False)/enable()暂停与恢复，回播会把它重新启用
+        if not strategy.enabled:
+            logger.info(f"策略 [{strategy_id}] 已停用，跳过回播")
+            return False
         logger.info(f"策略 [{strategy_id}] 开始回播{trading_date}日bar")
 
         try:
-            # 1. 暂停策略
-            strategy.enable(False)
+            # 1. 暂停策略（内部临时停用，不写入策略缓存）
+            strategy.enable(False, persist=False)
             # 2. 执行策略初始化方法
             await strategy.init(trading_date)
             logger.info(f"策略 [{strategy_id}] 初始化完成")
@@ -511,6 +433,8 @@ class StrategyManager:
             for bar in trading_bars:
                 await strategy.on_bar(bar)
             logger.info(f"策略 [{strategy_id}] K线回播完成,bar个数：{len(trading_bars)}")
+            # 5. 回播结束刷盘：推演出的信号随缓存落盘，重启直接恢复
+            strategy.save_state()
 
             return True
 
@@ -519,8 +443,8 @@ class StrategyManager:
             return False
 
         finally:
-            # 5. 恢复策略交易
-            strategy.enable()
+            # 6. 恢复策略交易（回到回播前的启用态，与缓存一致，无需写缓存）
+            strategy.enable(persist=False)
 
     async def replay_all_strategies(self) -> dict[str, Any]:
         """
@@ -546,17 +470,23 @@ class StrategyManager:
         # 1. 暂停交易
         self.trading_engine.pause()
         try:
+            # 停用的策略不回播（replay_strategy内跳过），保持停用
+            skipped_count = sum(1 for s in self.strategies.values() if not s.enabled)
             replayed_count = 0
             # 2. 对每个策略执行回播
             for strategy in self.strategies.values():
                 ret = await self.replay_strategy(strategy)
                 if ret:
                     replayed_count += 1
-            logger.info(f"所有策略回播完成，成功回播 {replayed_count} 个策略")
+            logger.info(
+                f"所有策略回播完成，成功回播 {replayed_count} 个策略，"
+                f"跳过停用策略 {skipped_count} 个"
+            )
 
             return {
                 "success": True,
                 "replayed_count": replayed_count,
+                "skipped_count": skipped_count,
                 "message": f"成功回播 {replayed_count} 个策略",
             }
 

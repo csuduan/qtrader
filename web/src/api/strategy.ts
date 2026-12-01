@@ -52,11 +52,11 @@ export const strategyApi = {
   },
 
   /**
-   * 回播所有有效策略行情
+   * 回播所有有效策略行情（停用的策略不回播，计入 skipped_count）
    */
-  replayAllStrategies: async (accountId?: string): Promise<{ replayed_count: number }> => {
+  replayAllStrategies: async (accountId?: string): Promise<{ replayed_count: number; skipped_count: number }> => {
     const config = accountId ? { params: { account_id: accountId } } : undefined
-    return api.post<{ replayed_count: number }>('/strategies/replay-all', null, config)
+    return api.post<{ replayed_count: number; skipped_count: number }>('/strategies/replay-all', null, config)
   },
 
   /**
@@ -76,6 +76,14 @@ export const strategyApi = {
     // 无信号时（side=0或未定义），传空对象
     const body = signal.side ? signal : {}
     await api.post(`/strategies/${strategyId}/update-signal`, body, config)
+  },
+
+  /**
+   * 删除单条策略信号（仅限已了结且无在途指令的信号）
+   */
+  deleteStrategySignal: async (strategyId: string, signalId: string, accountId?: string): Promise<void> => {
+    const config = accountId ? { params: { account_id: accountId } } : undefined
+    await api.post(`/strategies/${strategyId}/delete-signal`, { signal_id: signalId }, config)
   },
 
   /**

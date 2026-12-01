@@ -501,6 +501,27 @@ def test_order_cmd_to_dict():
     print("test_order_cmd_to_dict passed")
 
 
+def test_order_cmd_remark():
+    """测试备注字段：默认为空，序列化透传"""
+    plain = OrderCmd(
+        symbol="SHFE.rb2505", direction=Direction.SELL, offset=Offset.OPEN, volume=1
+    )
+    assert plain.remark == ""
+    assert plain.to_dict()["remark"] == ""
+
+    # 平多本意、锁仓下反向开空执行：开平标志与本意不符，靠备注区分
+    locked = OrderCmd(
+        symbol="SHFE.rb2505",
+        direction=Direction.SELL,
+        offset=Offset.OPEN,
+        volume=1,
+        remark="信号：平多头(锁仓)",
+    )
+    assert locked.to_dict()["remark"] == "信号：平多头(锁仓)"
+
+    print("test_order_cmd_remark passed")
+
+
 def test_order_cmd_trig_returns_order_request():
     """测试 trig 方法返回 OrderRequest"""
     cmd = OrderCmd(

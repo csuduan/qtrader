@@ -32,6 +32,7 @@ def make_cmd_payload(cmd_id: str, started_at: str, status: str = "RUNNING") -> d
         "offset": "OPEN",
         "limit_price": 3450.0,
         "source": "手动报单",
+        "remark": "信号：平多头(锁仓)",
         "started_at": started_at,
         "finished_at": None,
         "total_orders": 2,
@@ -84,6 +85,7 @@ class TestGetOrderCmdsStatus:
         assert first["offset"] == "OPEN"
         assert first["limit_price"] == 3450.0
         assert first["source"] == "手动报单"
+        assert first["remark"] == "信号：平多头(锁仓)"
         assert first["volume"] == 3
         assert first["filled_volume"] == 1
         assert first["total_orders"] == 2

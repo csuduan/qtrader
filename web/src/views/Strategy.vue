@@ -56,9 +56,22 @@
               />
             </template>
           </el-table-column>
-          <el-table-column label="持仓" :width="isMobile ? 70 : 100" align="center">
+          <el-table-column label="持仓" :width="isMobile ? 80 : 100" align="center">
             <template #default="{ row }">
-              <div class="position-info">
+              <el-tooltip v-if="isPositionMismatch(row)" placement="left" :show-after="200">
+                <template #content>
+                  <div>净持仓与信号净头寸不一致，台账与持仓可能脱节</div>
+                  <div>净持仓: {{ row.pos_long - row.pos_short }}</div>
+                  <div>信号净头寸: {{ row.signal_pos_net }}</div>
+                </template>
+                <div class="position-info">
+                  <span class="pos-long">{{ row.pos_long }}</span>
+                  <span class="pos-separator">|</span>
+                  <span class="pos-short">{{ row.pos_short }}</span>
+                  <el-icon class="mismatch-icon"><Warning /></el-icon>
+                </div>
+              </el-tooltip>
+              <div v-else class="position-info">
                 <span class="pos-long">{{ row.pos_long }}</span>
                 <span class="pos-separator">|</span>
                 <span class="pos-short">{{ row.pos_short }}</span>
@@ -153,6 +166,10 @@ function navigateToDetails(strategyId: string) {
   router.push(`/strategy/${strategyId}`)
 }
 
+function isPositionMismatch(row: StrategyRes): boolean {
+  return (row.pos_long - row.pos_short) !== (row.signal_pos_net ?? 0)
+}
+
 function getExitReasonText(reason: string | undefined): string {
   const reasonMap: Record<string, string> = {
     'TP': '止盈',
@@ -236,7 +253,7 @@ async function handleToggleClosingPaused(strategyId: string, paused: boolean) {
 async function handleReplayAll() {
   try {
     await ElMessageBox.confirm(
-      '当前只支持回播当日bar，流程：暂停策略 -> 重置策略 -> 回播当日bar -> 恢复策略。\n是否继续？',
+      '当前只支持回播当日bar，流程：暂停策略 -> 重置策略 -> 回播当日bar -> 恢复策略。\n已停用的策略不回播，保持停用。\n是否继续？',
       '确认回播当日bar',
       {
         confirmButtonText: '确认回播',
@@ -251,7 +268,8 @@ async function handleReplayAll() {
   replayAllLoading.value = true
   try {
     const result = await strategyApi.replayAllStrategies(store.selectedAccountId || undefined)
-    ElMessage.success(`回播完成，共回播 ${result.replayed_count} 个策略`)
+    const skipped = result.skipped_count ? `，跳过停用策略 ${result.skipped_count} 个` : ''
+    ElMessage.success(`回播完成，共回播 ${result.replayed_count} 个策略${skipped}`)
     await loadStrategies()
   } catch (error: any) {
     ElMessage.error(`回播策略失败: ${error.message}`)
@@ -344,6 +362,10 @@ watch(() => store.selectedAccountId, (newId) => {
 .pos-short {
   color: var(--el-color-success);
   font-weight: 500;
+}
+
+.mismatch-icon {
+  color: var(--el-color-warning);
 }
 
 .pos-price {

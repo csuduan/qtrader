@@ -9,17 +9,16 @@ RSI 可执行策略
 4. 设置止盈止损
 5. 强制平仓时间平仓
 
-执行：每交易日最多一条Signal（信号即台账，持久化signals表，重启恢复），
+执行：每交易日最多一条Signal（信号即台账，持久化到策略缓存，重启恢复），
 基类信号执行引擎逐tick按剩余手数发单——建仓优先激活反向锁腿，止盈/止损/
 强平标记exit后一律反向开仓锁仓退出（规避平今费，机制见base_strategy），
 跨日未结束信号init时作废退出。锁对子净头寸为0不做清理，
 由后续入场激活自然消耗。
 
-信号落库规则：只有触发过order_cmd的信号才持久化。新建信号仅存在
-内存，基类send_order_cmds实际发出带signal_id的指令时登记落库，此后
-信号更新（成交归因/止盈止损强平标记）同步落库；回播（replay_strategy
-直接调on_bar）推演出但零发单的信号不入库，重启后由回播重新推演。
-DB恢复的真实信号在回播中被止盈/止损标记属实盘状态追记，正常落库。
+信号缓存规则：信号即台账，创建、更新（成交归因/止盈止损强平标记）
+即写入策略缓存；回播（replay_strategy直接调on_bar）推演出的信号同样
+写缓存，回播结束再统一刷盘。缓存恢复的真实信号在回播中被止盈/止损
+标记属实盘状态追记，正常写缓存。
 """
 
 import contextlib
@@ -149,7 +148,7 @@ class RsiStrategy(BaseStrategy):
             self.indicator_mgr.update_hv(prev_close=self._prev_close)
 
         # 恢复信号台账（跨日未结束的作废退出，有成交的由执行引擎锁仓退出）
-        await self._load_signals()
+        self._load_signals()
         self._expire_stale_signals()
 
         self.inited = True
@@ -172,11 +171,11 @@ class RsiStrategy(BaseStrategy):
             s.exit_reason = "跨日作废退出"
             logger.warning(f"策略 [{self.strategy_id}] 跨日信号作废退出: {s.signal_id}")
         if stale:
-            self._save_signals_bg()
+            self.save_state()
 
     def update_params(self, params: dict[str, Any]) -> None:
         """
-        更新策略参数（只更新内存，不写入文件）
+        更新策略参数（只更新内存并写入策略缓存，不写入配置文件）
         Args:
             params: 要更新的参数字典
         """
@@ -245,7 +244,7 @@ class RsiStrategy(BaseStrategy):
             sig.exit_date = self._today_str()
             sig.exit_reason = "FORCE"
             self._record_signal_event("EXIT", sig.side, close_price, bar_time, "FORCE")
-            self._save_signals_bg()
+            self.save_state()
             logger.info(f"策略 [{self.strategy_id}] 信号结束: {sig}")
 
     async def _on_bar_high_vol(
@@ -274,7 +273,7 @@ class RsiStrategy(BaseStrategy):
                 self._record_signal_event(
                     "EXIT", sig.side, short_bar.close_price, bar_time, exit_reason
                 )
-                self._save_signals_bg()
+                self.save_state()
                 logger.info(f"策略 [{self.strategy_id}] 信号结束: {sig}")
 
         if sig:
@@ -294,6 +293,7 @@ class RsiStrategy(BaseStrategy):
             )
             self.signals.append(sig)
             self._record_signal_event("ENTRY", side, bar.close_price, bar_time)
+            self.save_state()
             logger.info(f"策略 [{self.strategy_id}] 高波信号开始: {sig}")
 
     async def _on_bar_rsi(self, bar: BarData, bar_time: time, short_bar: BarData | None) -> None:
@@ -313,7 +313,7 @@ class RsiStrategy(BaseStrategy):
                 sig.exit_date = self._today_str()
                 sig.exit_reason = exit_reason
                 self._record_signal_event("EXIT", sig.side, bar.close_price, bar_time, exit_reason)
-                self._save_signals_bg()
+                self.save_state()
                 logger.info(f"策略 [{self.strategy_id}] 信号结束: {sig}")
 
         if sig:
@@ -349,6 +349,7 @@ class RsiStrategy(BaseStrategy):
         )
         self.signals.append(sig)
         self._record_signal_event("ENTRY", side, bar.close_price, bar_time, entry_reason)
+        self.save_state()
         logger.info(f"策略 [{self.strategy_id}] 信号开始: {sig}")
 
     def _rsi_entry_reason(self, side: int) -> str:

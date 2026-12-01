@@ -45,6 +45,8 @@ class StrategyRes(BaseModel):
     signals: list[dict[str, Any]] = []
     pos_long: int = 0
     pos_short: int = 0
+    # 未了结信号净头寸（正多负空），与净持仓(pos_long-pos_short)不一致时前端提示
+    signal_pos_net: int = 0
     positions: list[StrategyPositionRes] = []
     trading_status: str | None = None
     updated_at: datetime = Field(default_factory=datetime.now)

@@ -11,7 +11,8 @@ from qtrader.trader.strategy.strategy_asym import AsymStrategy
 from qtrader.trader.strategy.strategy_rsi import RsiStrategy
 
 if TYPE_CHECKING:
-    from qtrader.trader.strategy_manager import StrategyManager, load_strategy_params
+    from qtrader.trader.strategy_manager import StrategyManager
+    from qtrader.utils.params_loader import load_strategy_params
 
 __all__ = [
     "BaseStrategy",

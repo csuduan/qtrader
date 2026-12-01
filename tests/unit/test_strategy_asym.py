@@ -7,7 +7,6 @@ ASYM 股指择时策略单元测试
 """
 
 import asyncio
-import json
 import math
 from datetime import datetime, timedelta
 from unittest.mock import AsyncMock, MagicMock
@@ -15,8 +14,8 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 
 from qtrader.models.object import BarData, Direction, Exchange, Offset
-from qtrader.models.po import SignalPo
 from qtrader.trader.order_cmd import OrderCmd, OrderCmdStatus
+from qtrader.trader.strategy.base_strategy import BaseStrategy
 from qtrader.trader.strategy.strategy_asym import (
     MORNING_BARS,
     AsymStrategy,
@@ -52,17 +51,15 @@ def make_bar(
 
 @pytest.fixture
 def strategy(monkeypatch: pytest.MonkeyPatch) -> AsymStrategy:
-    """IC策略实例：批次持久化替换为内存透传，下单走mock"""
+    """IC策略实例：策略缓存读写替换为空操作，下单走mock"""
 
-    async def _noop(self: AsymStrategy) -> None:
+    def _noop(self: AsymStrategy) -> None:
         pass
 
     monkeypatch.setattr(AsymStrategy, "_load_signals", _noop)
-    monkeypatch.setattr(AsymStrategy, "_save_signals", _noop)
+    monkeypatch.setattr(AsymStrategy, "save_state", _noop)
 
     config = MagicMock()
-    config.symbol = "IC2612"
-    config.volume = 1
     config.bar = "M1"
     config.params = {"symbol": "IC2612", "volume": 1}
     s = AsymStrategy("asym_ic", config)
@@ -179,14 +176,12 @@ class TestAsymSignal:
         assert (strategy._long_thr, strategy._short_thr) == (0.006, 0.008)
 
     def test_param_overrides_thresholds(self, monkeypatch: pytest.MonkeyPatch):
-        async def _noop(self: AsymStrategy) -> None:
+        def _noop(self: AsymStrategy) -> None:
             pass
 
         monkeypatch.setattr(AsymStrategy, "_load_signals", _noop)
-        monkeypatch.setattr(AsymStrategy, "_save_signals", _noop)
+        monkeypatch.setattr(AsymStrategy, "save_state", _noop)
         config = MagicMock()
-        config.symbol = "IC2612"
-        config.volume = 1
         config.bar = "M1"
         config.params = {"symbol": "IC2612", "asym_long_thr": 0.001, "asym_short_thr": 0.002}
         s = AsymStrategy("asym_ic2", config)
@@ -738,48 +733,24 @@ class TestDirectClose:
 
 
 @pytest.mark.unit
-class TestLegacyCompat:
-    """旧版持久化格式兼容"""
+class TestSignalCacheRoundTrip:
+    """策略缓存往返：批次信号与持仓写入缓存后重新加载一致"""
 
-    def test_parse_legacy_kv_payloads(self, strategy: AsymStrategy):
-        """旧版KV格式兼容（迁移用）：dict格式（含开平计数）与纯列表格式"""
-        start_day(strategy, DAY1)
-        feed_long_morning(strategy, DAY1)
-        feed_roll_bar(strategy, DAY1)
-        fill(strategy, sent_cmds(strategy)[0], 6000.0)
-
-        # 旧版dict格式（信号+当日开平计数一起存，开平计数已废弃仅忽略）
-        old_payload = json.dumps(
-            {
-                "signals": [
-                    s.model_dump(mode="json", exclude={"side", "status"}) for s in strategy.signals
-                ],
-                "opens_date": "2026-11-23",
-                "day_opens": {"IC2612": 1},
-            }
-        )
-        legacy = strategy._parse_payload(old_payload)
-        assert len(legacy) == 1
-        assert legacy[0].entry_filled_volume == 1
-
-        # 旧版纯信号列表格式
-        legacy_list = json.dumps(
-            [s.model_dump(mode="json", exclude={"side", "status"}) for s in legacy]
-        )
-        legacy = strategy._parse_payload(legacy_list)
-        assert len(legacy) == 1
-        assert legacy[0].entry_filled_volume == 1
-
-    def test_signal_po_mapping_round_trip(self, strategy: AsymStrategy):
-        """signals表映射：Signal → PO字段值 → Signal 往返一致"""
+    def test_batch_survives_restart(self, strategy: AsymStrategy):
+        """绕开fixture的空操作，走真实的save_state/_load_signals"""
         start_day(strategy, DAY1)
         feed_long_morning(strategy, DAY1)
         feed_roll_bar(strategy, DAY1)
         fill(strategy, sent_cmds(strategy)[0], 6000.0)
         sig = strategy.signals[0]
+        position = strategy.get_position("IC2612").model_dump()
 
-        po = SignalPo(
-            account_id="DQ", strategy_id=strategy.strategy_id, **strategy._signal_values(sig)
-        )
-        restored = strategy._po_to_signal(po)
-        assert restored == sig
+        BaseStrategy.save_state(strategy)
+        strategy.signals.clear()
+        strategy._positions.clear()
+        BaseStrategy._load_signals(strategy)
+        strategy.restore_config()
+        strategy.restore_positions()
+
+        assert [s.model_dump() for s in strategy.signals] == [sig.model_dump()]
+        assert strategy.get_position("IC2612").model_dump() == position

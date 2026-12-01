@@ -34,8 +34,6 @@ from qtrader.models.object import (
     Offset,
     OrderData,
     OrderStatus,
-    PositionData,
-    ProductType,
     TradeData,
 )
 from qtrader.utils.async_database import (
@@ -172,40 +170,6 @@ class TestBarDaoUpsert:
             "SHFE.rb2701", "1m", datetime(2026, 9, 9, 20, 0), datetime(2026, 9, 9, 22, 0)
         )
         assert len(got) == 1
-
-
-@pytest.mark.usefixtures("clean_tables")
-class TestPositionDao:
-    """StrategyPositionService：策略持仓在真实 PG 下的增改查删"""
-
-    async def test_save_load_update_clear(self):
-        from qtrader.trader.dao.position_dao import StrategyPositionService
-
-        svc = StrategyPositionService()
-        pos = PositionData(
-            symbol="SHFE.rb2701",
-            exchange=Exchange.SHFE,
-            strategy_id="ITEST_STRAT",
-            multiple=10,
-            pos_long_td=2,
-            hold_price_long=3500.0,
-        )
-        pos.extras["account_id"] = "ITEST"
-
-        assert await svc.save_position(pos) is True
-
-        loaded = await svc.load_positions("ITEST", "ITEST_STRAT")
-        assert len(loaded) == 1
-        assert loaded[0].pos_long_td == 2
-
-        # 更新：同键再存覆盖
-        pos.pos_long_td = 5
-        assert await svc.save_position(pos) is True
-        assert (await svc.load_positions("ITEST", "ITEST_STRAT"))[0].pos_long_td == 5
-
-        # 删除
-        assert await svc.clear_position("ITEST", "ITEST_STRAT", "SHFE.rb2701") is True
-        assert await svc.load_positions("ITEST", "ITEST_STRAT") == []
 
 
 @pytest.mark.usefixtures("clean_tables")
