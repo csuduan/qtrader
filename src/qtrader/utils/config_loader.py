@@ -75,7 +75,6 @@ class PathsConfig(BaseModel):
     switch_pos: str = "./data/switch_pos"
     target_pos: str = "./data/target_pos"
     logs: str = "./data/logs"
-    database: str = "./data/db"
     export: str = "./data/export"
     params: str = "./data/params"
     strategy: str = "./data/strategy"
@@ -563,22 +562,6 @@ def get_config_loader() -> ConfigLoader:
             if _config_loader is None:
                 _config_loader = ConfigLoader()
     return _config_loader
-
-
-def get_database_path(base_dir: str, account_id: str) -> str:
-    """获取数据库文件路径
-
-    Args:
-        base_dir: 数据库目录（来自 config.yaml paths.database）
-        account_id: 账户ID（"manager" 或具体账户ID）
-
-    Returns:
-        完整数据库文件路径
-    """
-    if account_id == "manager":
-        return f"{base_dir}/q-manager.db"
-    else:
-        return f"{base_dir}/q-trader-{account_id}.db"
 
 
 def get_log_dir(base_dir: str, app_name: str) -> str:
