@@ -241,7 +241,7 @@ class StrategyRes(BaseModel):
     config: dict[str, Any] | None = None
     base_params: list[Any] = []  # 基础参数定义
     ext_params: list[Any] = []  # 扩展参数定义
-    # 信号信息（从策略的get_signal()获取，今日最新一条）
+    # 信号信息（列表页展示用，最新一条有效信号；详情页用signals列表）
     signal: dict[str, Any] | None = None
     # 今日有效信号列表（未结束 + 今日退出，详情页展示）
     signals: list[dict[str, Any]] = []

@@ -100,7 +100,8 @@ class StrategyReqHandler(BaseReqHandler):
                 config=strategy.config.model_dump(),
                 base_params=base_params,
                 ext_params=ext_params,
-                signal=strategy.get_signal(),
+                # 列表展示用：最新一条有效信号（未结束或今日结束中入场时间最新）
+                signal=(s[0] if (s := strategy.get_today_signals()) else None),
                 pos_long=sum(pos.pos_long for pos in positions),
                 pos_short=sum(pos.pos_short for pos in positions),
                 signal_pos_net=strategy.signal_net_volume(),
@@ -166,7 +167,6 @@ class StrategyReqHandler(BaseReqHandler):
                 config=strategy.config.model_dump(),
                 base_params=base_params,
                 ext_params=ext_params,
-                signal=strategy.get_signal(),
                 signals=strategy.get_today_signals(),
                 pos_long=sum(pos.pos_long for pos in positions),
                 pos_short=sum(pos.pos_short for pos in positions),

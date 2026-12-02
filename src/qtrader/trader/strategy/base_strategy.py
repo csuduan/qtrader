@@ -320,12 +320,6 @@ class BaseStrategy:
             symbol, self.bar_type, trading_day, n_days
         )
 
-    def get_signal(self) -> (dict[str, Any]) | None:
-        """获取今日最新一条信号（列表页展示用；无entry_date的历史/手动信号视为今日）"""
-        today = self._today_str()
-        today_signals = [s for s in self.signals if s.entry_date in ("", today)]
-        return today_signals[-1].model_dump() if today_signals else None
-
     def get_signals(self) -> list[dict[str, Any]]:
         """获取全部信号（含历史批次）"""
         return [s.model_dump() for s in self.signals]

@@ -1391,23 +1391,65 @@ class TestBaseStrategyGetParams:
 
 
 class TestBaseStrategyGetSignal:
-    """BaseStrategy 获取信号测试"""
+    """列表信号取数测试（列表signal字段 = get_today_signals()首条）"""
 
-    def test_get_signal_returns_none_when_no_signal(self, strategy: BaseStrategy):
-        """测试无信号时返回 None"""
-        result = strategy.get_signal()
-        assert result is None
+    def test_today_signals_empty_when_no_signal(self, strategy: BaseStrategy):
+        """测试无信号时返回空列表"""
+        assert strategy.get_today_signals() == []
 
-    def test_get_signal_returns_signal_dict(self, strategy: BaseStrategy):
-        """测试返回信号字典"""
+    def test_today_signals_returns_signal_dict(self, strategy: BaseStrategy):
+        """测试返回信号字典（无entry_date的手动信号视为有效）"""
         strategy.signal = Signal(entry_price=3500.0, entry_volume=5)
-        result = strategy.get_signal()
+        result = strategy.get_today_signals()
 
-        assert result is not None
-        assert isinstance(result, dict)
-        assert result["side"] == 1
-        assert result["entry_price"] == 3500.0
-        assert result["entry_volume"] == 5
+        assert len(result) == 1
+        assert result[0]["side"] == 1
+        assert result[0]["entry_price"] == 3500.0
+        assert result[0]["entry_volume"] == 5
+
+    def test_today_signals_includes_carried_batch(self, strategy: BaseStrategy):
+        """昨日建仓未退出的结转批次也视为有效信号（ASYM午间列表不再显示空）"""
+        strategy.trading_day = datetime(2026, 11, 30)
+        strategy.signals = [
+            Signal(entry_date="2026-11-29", entry_time=time(14, 44), entry_volume=1),
+        ]
+        result = strategy.get_today_signals()
+
+        assert len(result) == 1
+        assert result[0]["entry_date"] == "2026-11-29"
+
+    def test_today_signals_latest_first(self, strategy: BaseStrategy):
+        """按入场时间倒序，首条即最新；昨日已结束信号被排除"""
+        strategy.trading_day = datetime(2026, 11, 30)
+        strategy.signals = [
+            Signal(entry_date="2026-11-30", entry_time=time(13, 35), entry_volume=1),
+            Signal(entry_date="2026-11-30", entry_time=time(9, 35), entry_volume=-1),
+            Signal(
+                entry_date="2026-11-29",
+                entry_volume=1,
+                entry_filled_volume=1,
+                exit_date="2026-11-29",
+                exit_filled_volume=1,
+            ),
+        ]
+        result = strategy.get_today_signals()
+
+        assert len(result) == 2
+        assert result[0]["entry_time"] == time(13, 35)
+
+    def test_today_signals_empty_when_all_finished_before_today(self, strategy: BaseStrategy):
+        """信号均在昨日结束前退出时返回空列表"""
+        strategy.trading_day = datetime(2026, 11, 30)
+        strategy.signals = [
+            Signal(
+                entry_date="2026-11-29",
+                entry_volume=1,
+                entry_filled_volume=1,
+                exit_date="2026-11-29",
+                exit_filled_volume=1,
+            ),
+        ]
+        assert strategy.get_today_signals() == []
 
     def test_get_today_signals_sorted_by_entry_time_desc(self, strategy: BaseStrategy):
         """测试今日信号按入场时间倒序（无时刻视为最早），且排除昨日已结束信号"""

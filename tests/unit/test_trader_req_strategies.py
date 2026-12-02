@@ -53,7 +53,7 @@ def make_strategy(strategy_id: str = "rsi_001") -> MagicMock:
     ]
     s.get_all_positions.return_value = {"IM2603": make_strat_pos()}
     s.get_position.return_value = make_strat_pos()
-    s.get_signal.return_value = {"side": 1}
+    s.get_today_signals.return_value = [{"side": 1}]
     s.signal_net_volume.return_value = 2
     s.get_trading_status.return_value = "RUNNING"
     s.send_order_cmds = AsyncMock()

@@ -564,9 +564,8 @@ class TestAsymIndicatorCollect:
         assert events[0]["price"] == 6000.0
         assert "做多" in events[0]["reason"]
 
-        # 框架signal字段同步（详情页展示）
-        signal = strategy.get_signal()
-        assert signal is not None
+        # 框架信号台账同步（详情页展示）
+        signal = strategy.get_today_signals()[0]
         assert (signal["side"], signal["entry_price"], signal["entry_volume"]) == (1, 6000.0, 1)
 
     def test_exit_event_next_day(self, strategy: AsymStrategy):
