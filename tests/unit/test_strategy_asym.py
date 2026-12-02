@@ -129,9 +129,11 @@ def feed_flat_morning(strategy: AsymStrategy, day: datetime, symbol: str = "IC26
     feed_morning(strategy, day, 6000.0, 6000.0, 6000.0, symbol)
 
 
-def feed_roll_bar(strategy: AsymStrategy, day: datetime, symbol: str = "IC2612") -> None:
+def feed_roll_bar(
+    strategy: AsymStrategy, day: datetime, symbol: str = "IC2612", price: float = 6000.0
+) -> None:
     """14:44 bar（收盘即14:45时点）触发换仓"""
-    feed(strategy, day.replace(hour=14, minute=44), 6000.0, symbol=symbol)
+    feed(strategy, day.replace(hour=14, minute=44), price, symbol=symbol)
 
 
 def sent_cmds(strategy: AsymStrategy) -> list[OrderCmd]:
@@ -224,7 +226,7 @@ class TestAcceptanceScenarios:
     """14:45换仓制验收场景"""
 
     def test_scenario1_same_direction_no_trade(self, strategy: AsymStrategy):
-        """场景1 同向零交易：次日同向信号不换仓，批次继续持有，连续多日零交易"""
+        """场景1 同向纸面换仓：旧批次按换仓基准价纸面退出、新批次同价入场，台账对倒零交易"""
         start_day(strategy, DAY1)
         feed_long_morning(strategy, DAY1)
         feed_roll_bar(strategy, DAY1)
@@ -239,24 +241,40 @@ class TestAcceptanceScenarios:
         fill(strategy, cmds[0], 6000.0)
         assert pos_net(strategy, "IC2612") == 1
 
-        # 次日同向信号：14:45换仓判定——零交易，批次存活
+        # 次日同向信号：14:45纸面换仓——旧批次退出+新批次入场，零交易
         start_day(strategy, DAY2)
         clear_cmds(strategy)
         feed_long_morning(strategy, DAY2)
-        feed_roll_bar(strategy, DAY2)
+        roll_price = 6100.0
+        feed_roll_bar(strategy, DAY2, price=roll_price)
         assert sent_cmds(strategy) == []
         assert pos_net(strategy, "IC2612") == 1
         signals = strategy.get_signals()
-        assert len(signals) == 1
-        assert signals[0]["exit_date"] == ""  # 批次未被退出
+        assert len(signals) == 2
+        old, new = signals
+        # 旧批次：纸面退出，盈亏=旧入价与新入价（换仓基准价）之差
+        assert old["exit_date"] == "2026-11-24"
+        assert "同向换仓" in old["exit_reason"]
+        assert old["exit_filled_volume"] == 1
+        assert old["exit_fill_price"] == roll_price
+        # 新批次：同价入场即建仓完成
+        assert new["entry_date"] == "2026-11-24"
+        assert new["entry_filled_volume"] == 1
+        assert new["entry_fill_price"] == roll_price
+        assert new["exit_date"] == ""
 
-        # 第三日同向：仍零交易
+        # 第三日同向：再次纸面换仓，仍零交易
         start_day(strategy, DAY3)
         clear_cmds(strategy)
         feed_long_morning(strategy, DAY3)
-        feed_roll_bar(strategy, DAY3)
+        feed_roll_bar(strategy, DAY3, price=6200.0)
         assert sent_cmds(strategy) == []
-        assert len(strategy.get_signals()) == 1
+        signals = strategy.get_signals()
+        assert len(signals) == 3
+        assert signals[1]["exit_date"] == "2026-11-25"
+        assert "同向换仓" in signals[1]["exit_reason"]
+        assert signals[2]["entry_date"] == "2026-11-25"
+        assert signals[2]["entry_filled_volume"] == 1
 
     def test_scenario2_reverse_roll(self, strategy: AsymStrategy):
         """场景2 反向换仓：入场先开新空，退出直接平旧多（平昨），净仓翻转（空1）"""
@@ -443,6 +461,42 @@ class TestReplayAndIdempotency:
         feed_roll_bar(strategy, DAY1)
         assert len(sent_cmds(strategy)) == 1
         assert len(strategy.get_signals()) == 1
+
+    def test_replaying_flag_suppresses_orders_but_rebuilds(self, strategy: AsymStrategy):
+        """回放抑制：_replaying期间换仓推演进台账，报单在send_order_cmds层被抑制"""
+        start_day(strategy, DAY1)
+        strategy._replaying = True
+        feed_long_morning(strategy, DAY1)
+        feed_roll_bar(strategy, DAY1)
+        assert sent_cmds(strategy) == []
+        signals = strategy.get_signals()
+        assert len(signals) == 1
+        assert signals[0]["entry_filled_volume"] == 0  # 报单被抑制，未成交
+
+    def test_clear_signals_for_replay_clears_all(self, strategy: AsymStrategy):
+        """回播前清除：全部信号（含结转批次）删除，在途指令撤单"""
+        start_day(strategy, DAY1)
+        feed_long_morning(strategy, DAY1)
+        feed_roll_bar(strategy, DAY1)
+        fill(strategy, sent_cmds(strategy)[0], 6000.0)
+
+        # 次日反向：旧批次退出一半在途 + 新批次建仓在途
+        start_day(strategy, DAY2)
+        clear_cmds(strategy)
+        feed_short_morning(strategy, DAY2)
+        feed_roll_bar(strategy, DAY2)
+        assert len(strategy.get_signals()) == 2
+
+        asyncio.run(strategy.clear_signals_for_replay())
+        assert strategy.get_signals() == []
+        # 两笔在途指令（旧批次退出+新批次建仓）均被撤单
+        assert strategy.strategy_manager.cancel_order_cmd.await_count == 2
+
+    def test_replay_trading_days_includes_prev_day(self, strategy: AsymStrategy):
+        """分段回放区间：[上一交易日, 当日]，批次隔夜可完整重建"""
+        strategy.strategy_manager.get_hist_start = AsyncMock(return_value=DAY1)
+        days = asyncio.run(strategy.replay_trading_days(DAY2))
+        assert days == [DAY1, DAY2]
 
 
 @pytest.mark.unit

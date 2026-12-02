@@ -9,9 +9,10 @@ IM：ASYM > +0.006 做多，ASYM < -0.008 做空；
 其余情况（含刚好等于阈值）当日不新增批次。
 
 建仓/退出（14:45换仓制）：早盘判定后，14:45比较今日信号方向与存量批次——
-同向则零交易（批次继续持有，可跨多日）；反向或无信号则退出存量批次
-（在原入场合约按账户今仓动态选平仓/锁仓），有信号时同时新建当日批次
-（入场激活优先：持仓有锁对子反向腿时平仓激活代替开仓，不足再开仓）。
+批次最多存活一夜：同向则纸面结转（旧批次按换仓基准价退出、新批次同价
+入场，台账对倒零交易）；反向或无信号则真实退出存量批次（在原入场合约
+按账户今仓动态选平仓/锁仓），有信号时同时新建当日批次（入场激活优先：
+持仓有锁对子反向腿时平仓激活代替开仓，不足再开仓）。
 换月后老合约上的存量批次于次日14:45强制迁移（平旧开新同向批次）。
 同一合约同向批次叠仓、反向批次按净额抵消，由分合约持仓自然体现。
 
@@ -95,7 +96,8 @@ class AsymStrategy(BaseStrategy):
     ASYM 股指择时策略
 
     IC/IM 各配置一个策略实例，独立计算信号和持仓。
-    信号列表即批次台账：14:45换仓——同向批次继续持有，反向/无信号退出。
+    信号列表即批次台账：14:45换仓——批次最多存活一夜，同向纸面结转（零交易），
+    反向/无信号真实退出。
     """
 
     def __init__(self, strategy_id: str, strategy_config: StrategyConfig):
@@ -212,9 +214,9 @@ class AsymStrategy(BaseStrategy):
             # 指标采集：当日bar及ASYM值（窗口内为瞬时值，判定后定格）
             self.indicator_mgr.record_bar(bar, digits=6, asym=self._current_asym())
 
-            # 14:45换仓：同向零交易，反向/无信号退出结转批次并按需新建当日批次
-            # （回播enabled=False不动作，信号由策略缓存恢复）
-            if self.enabled and bar_time >= ROLL_BAR:
+            # 14:45换仓：同向纸面结转（零交易），反向/无信号退出结转批次并按需新建当日批次
+            # （回放中同样执行换仓推演以重建批次台账，报单在send_order_cmds层被抑制）
+            if (self.enabled or self._replaying) and bar_time >= ROLL_BAR:
                 await self._ensure_roll(bar)
         except Exception:
             logger.exception("策略 [{}] on_bar 异常", self.strategy_id)
@@ -278,24 +280,32 @@ class AsymStrategy(BaseStrategy):
         await self._ensure_entry(bar)
         await self._ensure_exits(bar)
 
-    def _has_same_side_survivor(self) -> bool:
-        """当前合约上是否有同向结转批次存活（有则今日无需新建）"""
-        today = self._today_str()
-        return any(
-            s.entry_date < today
-            and s.symbol == self.symbol
-            and not s.exit_date
-            and s.side == self._today_signal
-            for s in self.signals
-        )
+    async def replay_trading_days(self, trading_date: datetime) -> list[datetime]:
+        """[上一交易日, 当日]：批次隔夜（最多存活一夜），从前一交易日起回放可完整重建台账"""
+        prev_start = await self.load_hist_start(self.symbol, trading_date, n_days=1)
+        days = []
+        if prev_start.date() < trading_date.date():
+            days.append(prev_start)
+        days.append(trading_date)
+        return days
+
+    async def clear_signals_for_replay(self) -> None:
+        """回播前清除全部信号及在途指令（含结转批次），回播从上一交易日起完整重算"""
+        removed_ids = {s.signal_id for s in self.signals}
+        if not removed_ids:
+            return
+        for cmd in list(self._pending_cmds):
+            if cmd.signal_id in removed_ids and not cmd.is_finished:
+                await self.cancel_order_cmd(cmd)
+        self.signals = []
+        self.save_state()
+        logger.info(f"策略 [{self.strategy_id}] 回播重建：已清除全部信号 {sorted(removed_ids)}")
 
     async def _ensure_entry(self, bar: BarData) -> None:
-        """14:45换仓入场：需要时创建当日批次并发建仓指令（同向批次存活则不新建）"""
+        """14:45换仓入场：今日有信号则创建当日批次（每交易日一批）并发建仓指令"""
         sig = self._today_signal_record()
         if sig is None:
             if self._today_signal == 0:
-                return
-            if self._has_same_side_survivor():
                 return
             if bar.datetime.time() > ROLL_BAR:
                 logger.warning(
@@ -313,7 +323,7 @@ class AsymStrategy(BaseStrategy):
                     self._signal_reason(self._today_asym) if self._today_asym is not None else ""
                 ),
             )
-            self.signals.append(sig)
+            self._register_signal(sig)
             self.save_state()
             self.indicator_mgr.record_event(
                 bar.datetime.strftime("%H:%M"),
@@ -324,6 +334,12 @@ class AsymStrategy(BaseStrategy):
             )
             logger.info(f"策略 [{self.strategy_id}] 新建信号: {sig}")
 
+        # 同向结转批次先纸面换仓（发单前完成，避免在途单重复建仓），差额由下方补单
+        for old in self._carried_signals():
+            if old.side == sig.side and old.symbol == sig.symbol and not old.exit_date:
+                self._paper_roll(old, sig, bar)
+                self.save_state()
+
         # 1:N重试：建仓完成或有进行中指令则跳过，否则补发剩余手数
         if sig.status != SignalStatus.ENTERING or self._has_pending_signal_cmd(sig.signal_id):
             return
@@ -333,22 +349,53 @@ class AsymStrategy(BaseStrategy):
         logger.info(f"策略 [{self.strategy_id}] 发出建仓指令: {sig.signal_id} {remaining}手")
 
     def _roll_exit_reason(self, sig: Signal) -> str:
-        """换仓退出原因（方向反转/无信号/换月迁移）"""
+        """换仓退出原因（同向换仓/方向反转/无信号/换月迁移）"""
         parts = []
-        if sig.side != self._today_signal:
-            parts.append("无信号" if self._today_signal == 0 else "方向反转")
+        if sig.side == self._today_signal:
+            parts.append("同向换仓")
+        elif self._today_signal == 0:
+            parts.append("无信号")
+        else:
+            parts.append("方向反转")
         if sig.symbol != self.symbol:
             parts.append("换月迁移")
         return f"批次{sig.entry_date}退出({'+'.join(parts)})"
 
+    def _paper_roll(self, old: Signal, new: Signal, bar: BarData) -> None:
+        """
+        同向换仓纸面结转：旧批次按换仓基准价退出、新批次同价入场，台账对倒零交易
+
+        对倒量=min(旧批次在场手数, 新批次目标剩余)，差额由执行引擎真实补单
+        （批次手数固定时差额恒为0）。持仓全程不动，仅台账归属转移，
+        每批次盈亏=相邻两个换仓基准价之差。
+        """
+        price = bar.close_price
+        pv = min(self._exit_remaining(old), abs(new.entry_volume) - new.entry_filled_volume)
+        if pv > 0:
+            old.exit_fill_price = (old.exit_fill_price * old.exit_filled_volume + price * pv) / (
+                old.exit_filled_volume + pv
+            )
+            old.exit_filled_volume += pv
+            new.entry_fill_price = (new.entry_fill_price * new.entry_filled_volume + price * pv) / (
+                new.entry_filled_volume + pv
+            )
+            new.entry_filled_volume += pv
+        old.exit_date = self._today_str()
+        old.exit_time = bar.datetime.time()
+        old.exit_price = price
+        old.exit_reason = self._roll_exit_reason(old)
+        self.indicator_mgr.record_event(
+            bar.datetime.strftime("%H:%M"), "EXIT", old.side, price, old.exit_reason
+        )
+        logger.info(
+            f"策略 [{self.strategy_id}] 同向换仓纸面结转{pv}手: 旧={old.signal_id} 新={new.signal_id}"
+        )
+
     async def _ensure_exits(self, bar: BarData) -> None:
-        """14:45换仓退出：同向批次继续持有，反向/无信号/换月迁移批次退出（原合约，未成交后续bar重发）"""
+        """14:45换仓退出：反向/无信号/换月迁移批次真实退出（原合约，未成交后续bar重发）；同向批次已在入场时纸面结转"""
         today = self._today_str()
         quotes = self.trading_engine.quotes if self.trading_engine else {}
         for sig in self._carried_signals():
-            if sig.side == self._today_signal and sig.symbol == self.symbol and not sig.exit_date:
-                # 同向批次存活：不退出（今日零交易）
-                continue
             remaining = self._exit_remaining(sig)
             if remaining <= 0:
                 if not sig.exit_date:

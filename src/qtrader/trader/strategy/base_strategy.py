@@ -200,6 +200,8 @@ class BaseStrategy:
 
         self.inited: bool = False
         self.enabled: bool = True
+        # 回放中标志：抑制报单（回放历史决策点不发单，结束后按最终台账统一补差）
+        self._replaying: bool = False
         self.bar_subscriptions: list[str] = []
         self.trading_day: datetime | None = None
         # 策略管理器引用
@@ -323,6 +325,85 @@ class BaseStrategy:
     def get_signals(self) -> list[dict[str, Any]]:
         """获取全部信号（含历史批次）"""
         return [s.model_dump() for s in self.signals]
+
+    def _register_signal(self, sig: Signal) -> None:
+        """
+        注册新信号（信号创建统一入口）：入台账前先尝试认领孤儿持仓为已成交
+
+        认领必须在发出任何报单前完成（在途成交会同时更新持仓与信号成交，
+        事后再认领会重复计入），因此创建点必须经此入口，不允许直接append。
+        """
+        self._adopt_orphan_position(sig)
+        self.signals.append(sig)
+
+    def _adopt_orphan_position(self, sig: Signal) -> None:
+        """
+        认领孤儿持仓：策略净持仓中未被未了结信号占用的同向部分，计为新信号已成交
+
+        仅认领同合约、同方向的孤儿（方向相反意味着需要真实反手交易，不认领），
+        成交价按持仓均价回填；不足部分由信号执行引擎照常补报单。
+        """
+        if sig.side == 0:
+            return
+        pos = self._positions.get(sig.symbol)
+        if pos is None:
+            return
+        occupied = sum(
+            s.side * self._exit_remaining(s) for s in self.signals if s.symbol == sig.symbol
+        )
+        orphan = (pos.pos_long - pos.pos_short) - occupied
+        if orphan * sig.side <= 0:
+            return
+        adopt = min(abs(sig.entry_volume) - sig.entry_filled_volume, abs(orphan))
+        if adopt <= 0:
+            return
+        sig.entry_fill_price = (
+            pos.hold_price_long if sig.side == 1 else pos.hold_price_short
+        ) or 0.0
+        sig.entry_filled_volume += adopt
+        logger.warning(
+            f"策略 [{self.strategy_id}] 信号 {sig.signal_id} 认领孤儿持仓 {adopt}手"
+            f"（净持仓占用外剩余{orphan}，均价{sig.entry_fill_price}），该部分不再报单"
+        )
+
+    async def clear_signals_for_replay(self) -> None:
+        """回播前清除待重算的信号（日内策略：仅当日；隔夜策略重写为全部）"""
+        await self.clear_today_signals()
+
+    async def replay_trading_days(self, trading_date: datetime) -> list[datetime]:
+        """
+        回放的交易日列表（按序逐日分段回放，每段init重置日界状态）
+
+        日内策略默认仅当日；隔夜策略（如ASYM）重写为含上一交易日，
+        以完整重建结转批次的台账。
+
+        Args:
+            trading_date: 当前交易日
+
+        Returns:
+            交易日列表（按时间升序，最后一段为当前交易日）
+        """
+        return [trading_date]
+
+    async def clear_today_signals(self) -> None:
+        """
+        清除当日信号及其在途指令（回播重建用），历史结转批次保留
+
+        先撤销在途指令再清除：成交回报按cmd.signal_id路由，指令在途时清信号
+        会导致后续成交无法归因。清除后写缓存，防止init从缓存恢复出已清除的信号。
+        """
+        today = self._today_str()
+        if not today:
+            return
+        removed_ids = {s.signal_id for s in self.signals if s.entry_date == today}
+        if not removed_ids:
+            return
+        for cmd in list(self._pending_cmds):
+            if cmd.signal_id in removed_ids and not cmd.is_finished:
+                await self.cancel_order_cmd(cmd)
+        self.signals = [s for s in self.signals if s.entry_date != today]
+        self.save_state()
+        logger.info(f"策略 [{self.strategy_id}] 回播重建：已清除当日信号 {sorted(removed_ids)}")
 
     def signal_net_volume(self) -> int:
         """未了结信号净头寸（正多负空）：应与策略净持仓一致，不一致说明台账与持仓脱节"""
@@ -1012,9 +1093,15 @@ class BaseStrategy:
 
     # ==================== 交易接口 ====================
     async def send_order_cmds(self, cmds: list[OrderCmd]) -> None:
-        """发送报单指令（支持多指令）"""
+        """发送报单指令（支持多指令）；回放期间抑制发单，由回放结束后的补差统一处理"""
         if self.param is None:
             logger.error(f"策略 [{self.strategy_id}] 的参数未初始化")
+            return
+        if self._replaying:
+            logger.info(
+                f"策略 [{self.strategy_id}] 回放中，抑制报单: "
+                f"{[(c.direction, c.offset, c.volume) for c in cmds]}"
+            )
             return
 
         for cmd in cmds:

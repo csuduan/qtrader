@@ -515,6 +515,12 @@ class TestReplay:
 
         s.enable = enable
         s.init = AsyncMock(return_value=True)
+        s.clear_signals_for_replay = AsyncMock()
+        s.replay_trading_days = AsyncMock(
+            side_effect=lambda trading_date: [trading_date]
+        )
+        s.execute_signals = AsyncMock()
+        s._replaying = False
         return s
 
     @staticmethod
@@ -524,19 +530,41 @@ class TestReplay:
 
     @pytest.mark.asyncio
     async def test_replay_enabled_strategy(self, manager, engine):
-        """启用中的策略：暂停 -> 初始化 -> 回放当日bar -> 恢复启用"""
+        """启用中的策略：暂停 -> 清信号 -> 初始化 -> 回放当日bar -> 补差 -> 恢复启用"""
         self._prepare(manager, engine)
         s = self._strategy("on", enabled=True)
 
         assert await manager.replay_strategy(s) is True
 
+        s.clear_signals_for_replay.assert_awaited_once()
         s.init.assert_awaited_once()
         assert s.on_bar.await_count == 2
         # 回播结束刷盘：推演出的信号随缓存落盘
         s.save_state.assert_called_once()
+        # 回放结束后按最终台账统一补差
+        s.execute_signals.assert_awaited_once()
+        assert s._replaying is False
         # 内部暂停/恢复不写缓存（persist=False），重启后不保留回播暂停态
         assert s.enable_calls == [(False, False), (True, False)]
         assert s.enabled is True
+
+    @pytest.mark.asyncio
+    async def test_replay_multi_day_segments(self, manager, engine):
+        """分段回放：replay_trading_days返回多日时逐日init+回放+段末落盘"""
+        self._prepare(manager, engine)
+        s = self._strategy("on", enabled=True)
+        day1 = datetime(2026, 9, 2)
+        day2 = datetime(2026, 9, 3)
+        s.replay_trading_days = AsyncMock(return_value=[day1, day2])
+
+        assert await manager.replay_strategy(s) is True
+
+        assert s.init.await_count == 2
+        assert [c.args[0] for c in s.init.await_args_list] == [day1, day2]
+        assert manager.load_hist_bars.await_count == 2
+        assert s.on_bar.await_count == 4  # 每日2根
+        assert s.save_state.call_count == 2  # 段末各落盘一次
+        s.execute_signals.assert_awaited_once()
 
     @pytest.mark.asyncio
     async def test_replay_skips_disabled_strategy(self, manager, engine):

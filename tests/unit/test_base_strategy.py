@@ -1473,6 +1473,124 @@ class TestBaseStrategyGetSignal:
         assert [s["entry_time"] for s in result] == [time(13, 35), time(9, 35), None]
 
 
+# ==================== TestRegisterSignalAdoption ====================
+
+
+class TestRegisterSignalAdoption:
+    """信号注册时的孤儿持仓认领（同合约同向、报单前一次性）"""
+
+    @staticmethod
+    def _set_pos(
+        strategy: BaseStrategy,
+        long_td: int = 0,
+        short_td: int = 0,
+        hold_long: float = 0.0,
+        hold_short: float = 0.0,
+        symbol: str = "SHFE.rb2505",
+    ) -> None:
+        strategy._positions[symbol] = PositionData(
+            symbol=symbol,
+            exchange=Exchange.SHFE,
+            pos_long_td=long_td,
+            pos_short_td=short_td,
+            hold_price_long=hold_long,
+            hold_price_short=hold_short,
+        )
+
+    def test_adopts_same_direction_orphan(self, strategy: BaseStrategy):
+        """孤儿多头被新多信号全额认领，按持仓均价回填，不再报单"""
+        self._set_pos(strategy, long_td=2, hold_long=3500.0)
+        sig = Signal(signal_id="s1", symbol="SHFE.rb2505", entry_volume=2)
+
+        strategy._register_signal(sig)
+
+        assert sig.entry_filled_volume == 2
+        assert sig.entry_fill_price == 3500.0
+        assert strategy.signals == [sig]
+
+    def test_partial_adoption(self, strategy: BaseStrategy):
+        """孤儿不足目标手数时部分认领，差额留给执行引擎补报"""
+        self._set_pos(strategy, long_td=1, hold_long=3500.0)
+        sig = Signal(signal_id="s1", symbol="SHFE.rb2505", entry_volume=3)
+
+        strategy._register_signal(sig)
+
+        assert sig.entry_filled_volume == 1
+
+    def test_no_adoption_opposite_direction(self, strategy: BaseStrategy):
+        """孤儿方向与信号相反（需真实反手交易）不认领"""
+        self._set_pos(strategy, long_td=2, hold_long=3500.0)
+        sig = Signal(signal_id="s1", symbol="SHFE.rb2505", entry_volume=-2)
+
+        strategy._register_signal(sig)
+
+        assert sig.entry_filled_volume == 0
+
+    def test_no_adoption_when_occupied_by_other_signal(self, strategy: BaseStrategy):
+        """持仓已被未了结信号占用时不存在孤儿，不认领"""
+        self._set_pos(strategy, long_td=1, hold_long=3500.0)
+        strategy.signals = [
+            Signal(
+                signal_id="old",
+                symbol="SHFE.rb2505",
+                entry_date="2026-11-29",
+                entry_volume=1,
+                entry_filled_volume=1,
+            )
+        ]
+        sig = Signal(signal_id="s1", symbol="SHFE.rb2505", entry_volume=1)
+
+        strategy._register_signal(sig)
+
+        assert sig.entry_filled_volume == 0
+
+    def test_no_adoption_cross_symbol(self, strategy: BaseStrategy):
+        """其他合约的孤儿持仓不认领"""
+        self._set_pos(strategy, long_td=2, hold_long=3500.0, symbol="SHFE.hc2505")
+        sig = Signal(signal_id="s1", symbol="SHFE.rb2505", entry_volume=2)
+
+        strategy._register_signal(sig)
+
+        assert sig.entry_filled_volume == 0
+
+
+class TestClearTodaySignals:
+    """回播前清除当日信号（含在途指令撤单），历史结转批次保留"""
+
+    def test_clears_today_keeps_carried(self, strategy: BaseStrategy):
+        strategy.trading_day = datetime(2026, 11, 30)
+        strategy.save_state = MagicMock()
+        strategy.signals = [
+            Signal(
+                signal_id="old",
+                entry_date="2026-11-29",
+                entry_volume=1,
+                entry_filled_volume=1,
+            ),
+            Signal(signal_id="today", entry_date="2026-11-30", entry_volume=1),
+        ]
+
+        asyncio.run(strategy.clear_today_signals())
+
+        assert [s.signal_id for s in strategy.signals] == ["old"]
+        strategy.save_state.assert_called_once()
+
+    def test_cancels_pending_cmds_of_removed_signals(self, strategy: BaseStrategy):
+        strategy.trading_day = datetime(2026, 11, 30)
+        strategy.save_state = MagicMock()
+        strategy.signals = [Signal(signal_id="today", entry_date="2026-11-30", entry_volume=1)]
+        cmd = MagicMock()
+        cmd.signal_id = "today"
+        cmd.is_finished = False
+        strategy._pending_cmds = [cmd]
+        strategy.cancel_order_cmd = AsyncMock()
+
+        asyncio.run(strategy.clear_today_signals())
+
+        strategy.cancel_order_cmd.assert_awaited_once_with(cmd)
+        assert strategy.signals == []
+
+
 # ==================== TestCloseStalePositions ====================
 
 

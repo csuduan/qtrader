@@ -386,14 +386,15 @@ class StrategyManager:
 
     async def replay_strategy(self, strategy: BaseStrategy) -> bool:
         """
-        回播当日策略行情（仅回播启用中的策略，停用的策略跳过且保持停用）
+        回播策略行情，重算信号台账（仅回播启用中的策略，停用的策略跳过且保持停用）
         流程：
         1. 暂停策略交易，暂停接收实时tick、bar推送
-        2. 执行策略初始化方法
-        3. 从网关获取kline
-        4. 从kline中选出当前交易日的bar(按时间排序)
-        5. 循环调用on_bar()
-        6. 恢复策略交易，接收实时tick、bar推送
+        2. 清除待重算的信号及其在途指令（日内策略清当日，隔夜策略清全部）
+        3. 按交易日分段回放（日内策略仅当日，隔夜策略含上一交易日）：
+           每段init重置日界状态，回放该日bar；回放期间报单被抑制
+           （_replaying），重算的信号经孤儿持仓认领对齐既有仓位
+        4. 回放结束刷盘缓存，恢复策略交易
+        5. 按最终台账统一补差（追平既有持仓，只补真实缺额）
 
         Args:
             strategy: 要回播的策略
@@ -415,26 +416,32 @@ class StrategyManager:
         try:
             # 1. 暂停策略（内部临时停用，不写入策略缓存）
             strategy.enable(False, persist=False)
-            # 2. 执行策略初始化方法
-            await strategy.init(trading_date)
-            logger.info(f"策略 [{strategy_id}] 初始化完成")
-
-            # 3. 从网关获取kline
-            # 获取策略订阅的合约和周期
-            if len(strategy.bar_subscriptions) == 0:
-                logger.error(f"策略 [{strategy_id}] 未配置bar订阅")
-                return False
-
-            symbol, interval = strategy.bar_subscriptions[0].split("-")
-            trading_bars = await self.load_hist_bars(
-                symbol, interval, trading_date, trading_date + timedelta(days=1)
+            # 2. 清除待重算信号（含在途指令撤单），回播重算
+            await strategy.clear_signals_for_replay()
+            # 3. 按交易日分段回放
+            days = await strategy.replay_trading_days(trading_date)
+            strategy._replaying = True
+            total_bars = 0
+            for day in days:
+                await strategy.init(day)
+                if len(strategy.bar_subscriptions) == 0:
+                    logger.error(f"策略 [{strategy_id}] 未配置bar订阅")
+                    return False
+                symbol, interval = strategy.bar_subscriptions[0].split("-")
+                trading_bars = await self.load_hist_bars(
+                    symbol, interval, day, day + timedelta(days=1)
+                )
+                for bar in trading_bars:
+                    await strategy.on_bar(bar)
+                # 段末落盘：下一段init从缓存读回已重建的信号台账
+                strategy.save_state()
+                total_bars += len(trading_bars)
+            logger.info(
+                f"策略 [{strategy_id}] K线回播完成,回放{len(days)}个交易日共{total_bars}根bar"
             )
-            # 4. 循环调用on_bar()
-            for bar in trading_bars:
-                await strategy.on_bar(bar)
-            logger.info(f"策略 [{strategy_id}] K线回播完成,bar个数：{len(trading_bars)}")
-            # 5. 回播结束刷盘：推演出的信号随缓存落盘，重启直接恢复
-            strategy.save_state()
+            # 4. 解除回放抑制，按最终台账统一补差（回放期被抑制的真实缺额在此补发）
+            strategy._replaying = False
+            await strategy.execute_signals()
 
             return True
 
@@ -443,7 +450,8 @@ class StrategyManager:
             return False
 
         finally:
-            # 6. 恢复策略交易（回到回播前的启用态，与缓存一致，无需写缓存）
+            # 5. 恢复策略交易（回到回播前的启用态，与缓存一致，无需写缓存）
+            strategy._replaying = False
             strategy.enable(persist=False)
 
     async def replay_all_strategies(self) -> dict[str, Any]:

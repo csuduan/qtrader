@@ -291,7 +291,7 @@ class RsiStrategy(BaseStrategy):
                 entry_time=bar_time,
                 entry_volume=side * self.volume,
             )
-            self.signals.append(sig)
+            self._register_signal(sig)
             self._record_signal_event("ENTRY", side, bar.close_price, bar_time)
             self.save_state()
             logger.info(f"策略 [{self.strategy_id}] 高波信号开始: {sig}")
@@ -347,7 +347,7 @@ class RsiStrategy(BaseStrategy):
             entry_volume=side * self.volume,
             entry_reason=entry_reason,
         )
-        self.signals.append(sig)
+        self._register_signal(sig)
         self._record_signal_event("ENTRY", side, bar.close_price, bar_time, entry_reason)
         self.save_state()
         logger.info(f"策略 [{self.strategy_id}] 信号开始: {sig}")
