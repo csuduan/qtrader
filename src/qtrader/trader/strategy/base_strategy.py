@@ -24,6 +24,7 @@ from qtrader.trader.order_cmd import OrderCmd
 from qtrader.trader.strategy import state_cache
 from qtrader.utils.config_loader import StrategyConfig
 from qtrader.utils.logger import get_logger
+from qtrader.utils.symbol_resolver import resolve_symbol
 
 if TYPE_CHECKING:
     from qtrader.models.object import PositionData
@@ -254,7 +255,7 @@ class BaseStrategy:
         # 解析参数
         if self.config.params:
             self.param = BaseParam.model_validate(self.config.params)
-            self.symbol = self.param.symbol
+            self.symbol = self._resolve_param_symbol(self.param.symbol)
             self.volume = self.param.volume
         else:
             self.enabled = False
@@ -458,12 +459,20 @@ class BaseStrategy:
         self.save_state()
         logger.info(f"策略 [{self.strategy_id}] 参数已更新: {params}")
 
+    def _resolve_param_symbol(self, symbol: str) -> str:
+        """解析参数中的主力连续代码（如IC999）为当前交易日实际合约"""
+        day = self.trading_day.date() if self.trading_day else datetime.now().date()
+        return resolve_symbol(symbol, day)
+
     def _sync_symbol_from_param(self) -> None:
         """参数更新后同步合约代码，合约切换时清理状态并重新订阅行情（换月场景）"""
-        if not self.param or not self.param.symbol or self.param.symbol == self.symbol:
+        if not self.param or not self.param.symbol:
+            return
+        new_symbol = self._resolve_param_symbol(self.param.symbol)
+        if new_symbol == self.symbol:
             return
         old_symbol = self.symbol
-        self.symbol = self.param.symbol
+        self.symbol = new_symbol
         logger.info(f"策略 [{self.strategy_id}] 合约切换: {old_symbol} -> {self.symbol}")
         # 旧信号基于老合约价格产生，清理避免新合约价格误触发止盈止损
         self.clear_signal()

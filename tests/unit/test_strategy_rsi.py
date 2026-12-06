@@ -632,3 +632,38 @@ class TestHvParams:
         hv_strategy.update_params({"mode": "0"})
         assert hv_strategy.param.mode == 0
         assert hv_strategy.config.params["mode"] == 0
+
+
+@pytest.mark.unit
+class TestSymbolResolution:
+    """主力连续代码解析（init走真实流程）"""
+
+    def test_init_resolves_main_contract_symbol(
+        self, tmp_path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """参数symbol为主力连续代码（IM999）时，init按切换表解析为实际合约，原始参数不改写"""
+        from unittest.mock import AsyncMock
+
+        table = tmp_path / "main_contract.csv"
+        table.write_text("品种,交易日,主力合约\nIM,2026-11-20,IM2612\n", encoding="utf-8")
+
+        class _FakeLoader:
+            def main_contract_table_path(self):
+                return table
+
+        monkeypatch.setattr(
+            "qtrader.utils.symbol_resolver.get_config_loader", lambda: _FakeLoader()
+        )
+        monkeypatch.setattr(RsiStrategy, "_load_signals", lambda self: None)
+        monkeypatch.setattr(RsiStrategy, "save_state", lambda self: None)
+
+        config = MagicMock()
+        config.bar = "M1"
+        config.params = {"symbol": "IM999", "rsi_n": 3, "short_k": 5, "long_k": 15}
+        s = RsiStrategy("rsi_999", config)
+        s.load_hist_start = AsyncMock(return_value=datetime(2026, 11, 20))
+        s.load_hist_bars = AsyncMock(return_value=[])
+
+        assert asyncio.run(s.init(datetime(2026, 12, 3))) is True
+        assert s.symbol == "IM2612"
+        assert s.param.symbol == "IM999"  # 原始连续代码保留，次日init重新解析

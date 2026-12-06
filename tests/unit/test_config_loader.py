@@ -491,6 +491,71 @@ class TestConfigLoader:
 
         assert config1 is config2
 
+    def test_load_config_resolves_subs_magic_symbols(self, temp_config_dir, sample_config_yaml):
+        """全局subs中的主力连续代码（IC999）在配置加载时解析为实际合约"""
+        table = temp_config_dir / "main_contract.csv"
+        table.write_text("品种,交易日,主力合约\nIC,2026-01-05,IC2612\n", encoding="utf-8")
+        sample_config_yaml["paths"]["main_contract_table"] = "main_contract.csv"
+        sample_config_yaml["subs"] = {
+            "subscribe_symbols": ["IC999", "IM2612"],
+            "subscribe_bars": ["IC999-M1", "IM2612-M5"],
+        }
+        config_file = temp_config_dir / "config.yaml"
+        with open(config_file, "w", encoding="utf-8") as f:
+            yaml.dump(sample_config_yaml, f)
+
+        loader = ConfigLoader(config_dir=str(temp_config_dir))
+        config = loader.load_config()
+
+        assert config.subs.subscribe_symbols == ["IC2612", "IM2612"]
+        assert config.subs.subscribe_bars == ["IC2612-M1", "IM2612-M5"]
+
+    def test_load_account_config_resolves_params_file(
+        self, temp_config_dir, sample_config_yaml, sample_account_yaml
+    ):
+        """账户配置加载时预解析params_file，策略params直接可用"""
+        params_dir = temp_config_dir / "params"
+        params_dir.mkdir()
+        (params_dir / "param_test.csv").write_text(
+            "strategy_id,symbol,volume\ntest_strategy,IC999,2\n", encoding="utf-8"
+        )
+        sample_config_yaml["paths"]["params"] = str(params_dir)
+        config_file = temp_config_dir / "config.yaml"
+        with open(config_file, "w", encoding="utf-8") as f:
+            yaml.dump(sample_config_yaml, f)
+
+        sample_account_yaml["strategies"]["test_strategy"]["params_file"] = "param_test.csv"
+        account_file = temp_config_dir / "account-test_account_001.yaml"
+        with open(account_file, "w", encoding="utf-8") as f:
+            yaml.dump(sample_account_yaml, f)
+
+        loader = ConfigLoader(config_dir=str(temp_config_dir))
+        account = loader._load_account_config("test_account_001")
+
+        strategy = account.strategies["test_strategy"]
+        assert strategy.params["symbol"] == "IC999"
+        assert strategy.params["volume"] == "2"
+
+    def test_load_account_config_params_file_missing(
+        self, temp_config_dir, sample_config_yaml, sample_account_yaml
+    ):
+        """params_file缺失时配置加载不报错，params保持yaml原值"""
+        sample_config_yaml["paths"]["params"] = str(temp_config_dir / "params")
+        config_file = temp_config_dir / "config.yaml"
+        with open(config_file, "w", encoding="utf-8") as f:
+            yaml.dump(sample_config_yaml, f)
+
+        sample_account_yaml["strategies"]["test_strategy"]["params_file"] = "missing.csv"
+        sample_account_yaml["strategies"]["test_strategy"]["params"] = {"symbol": "IM2612"}
+        account_file = temp_config_dir / "account-test_account_001.yaml"
+        with open(account_file, "w", encoding="utf-8") as f:
+            yaml.dump(sample_account_yaml, f)
+
+        loader = ConfigLoader(config_dir=str(temp_config_dir))
+        account = loader._load_account_config("test_account_001")
+
+        assert account.strategies["test_strategy"].params == {"symbol": "IM2612"}
+
     def test_load_config_scans_account_files(
         self, temp_config_dir, sample_config_yaml, sample_account_yaml
     ):

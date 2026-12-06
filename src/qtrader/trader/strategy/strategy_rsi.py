@@ -110,7 +110,7 @@ class RsiStrategy(BaseStrategy):
         # 创建RsiParam实例
         if self.config.params and len(self.config.params) > 0:
             self.param: RsiParam = RsiParam(**self.config.params)
-            self.symbol = self.param.symbol
+            self.symbol = self._resolve_param_symbol(self.param.symbol)
             self.volume = self.param.volume
             self.param.lock_position = True
         else:

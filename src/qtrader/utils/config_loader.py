@@ -9,6 +9,7 @@
 
 import os
 import threading
+from datetime import date
 from pathlib import Path
 from typing import Any
 
@@ -80,6 +81,8 @@ class PathsConfig(BaseModel):
     strategy: str = "./data/strategy"
     # 账户配置文件（account-{ID}.yaml）目录，默认与config.yaml同目录
     accounts: str | None = None
+    # 主力切换表CSV路径（品种、交易日、主力合约），相对路径基于config.yaml目录
+    main_contract_table: str | None = None
 
 
 class JobConfig(BaseModel):
@@ -455,7 +458,40 @@ class ConfigLoader:
         if not app_config.socket.socket_dir or app_config.socket.socket_dir == "./data/socks":
             app_config.socket.socket_dir = app_config.paths.socket_dir
 
+        self._resolve_subs_symbols(app_config)
         return app_config
+
+    def _resolve_subs_symbols(self, app_config: AppConfig) -> None:
+        """
+        全局订阅配置中的主力连续代码（如IC999）在配置加载时统一解析为实际合约
+
+        策略参数不在此处解析：连续代码需保留在参数中（解析结果若固化进策略缓存，
+        次日init将无法自动换月），由策略init按交易日解析到运行时字段。
+
+        Args:
+            app_config: 待加载的全局配置对象（原地修改subs）
+        """
+        from qtrader.utils.symbol_resolver import resolve_symbol
+
+        table = app_config.paths.main_contract_table
+        if table:
+            path = Path(table)
+            # 显式传路径：避免resolve_symbol回查配置造成递归加载
+            table_path = str(path if path.is_absolute() else self.config_dir / path)
+        else:
+            table_path = ""
+        today = date.today()
+        subs = app_config.subs
+        subs.subscribe_symbols = [
+            resolve_symbol(s, today, table_path) for s in subs.subscribe_symbols
+        ]
+        resolved_bars = []
+        for item in subs.subscribe_bars:
+            if "-" in item:
+                symbol, interval = item.split("-", 1)
+                item = f"{resolve_symbol(symbol, today, table_path)}-{interval}"
+            resolved_bars.append(item)
+        subs.subscribe_bars = resolved_bars
 
     def accounts_dir(self) -> Path:
         """
@@ -469,6 +505,22 @@ class ConfigLoader:
         except FileNotFoundError:
             accounts = None
         return Path(accounts) if accounts else self.config_dir
+
+    def main_contract_table_path(self) -> Path | None:
+        """
+        主力切换表CSV路径（paths.main_contract_table，相对路径基于config.yaml目录）
+
+        Returns:
+            切换表路径，未配置或config.yaml缺失时返回None
+        """
+        try:
+            table = self._load_app_config().paths.main_contract_table
+        except FileNotFoundError:
+            return None
+        if not table:
+            return None
+        path = Path(table)
+        return path if path.is_absolute() else self.config_dir / path
 
     def _load_account_config(self, account_id: str) -> AccountConfig:
         """
@@ -488,7 +540,30 @@ class ConfigLoader:
             config_data = yaml.safe_load(f)
 
         account = AccountConfig(**config_data)
+        self._resolve_strategy_params(account)
         return account
+
+    def _resolve_strategy_params(self, account: AccountConfig) -> None:
+        """
+        账户配置加载时预解析策略参数文件（params_file → params）
+
+        解析结果作为初始参数：Trader重启时策略缓存仍优先（restore_config合并覆盖），
+        每日reset与手动init会重读文件刷新（{date}文件名按当日解析）。
+
+        Args:
+            account: 待加载的账户配置对象（原地修改strategies的params）
+        """
+        if not account.strategies:
+            return
+        from qtrader.utils.params_loader import load_strategy_params
+
+        try:
+            params_dir = self._load_app_config().paths.params
+        except FileNotFoundError:
+            return
+        for strategy_id, strategy in account.strategies.items():
+            if strategy.params_file:
+                load_strategy_params(strategy, strategy_id, params_dir)
 
     def update_account_config_field(self, account_id: str, key: str, value: Any) -> None:
         """

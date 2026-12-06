@@ -44,13 +44,16 @@ def load_csv_file(csv_path: str) -> dict[str, dict[str, str]]:
         return {}
 
 
-def load_strategy_params(config: StrategyConfig, strategy_id: str) -> dict[str, Any]:
+def load_strategy_params(
+    config: StrategyConfig, strategy_id: str, params_dir: str | None = None
+) -> dict[str, Any]:
     """
     加载策略参数
 
     Args:
         config: 策略配置对象
         strategy_id: 策略ID
+        params_dir: 参数文件目录（显式传入时跳过全局配置查询，供配置加载器使用）
 
     Returns:
         dict: 合并后的策略参数
@@ -66,8 +69,10 @@ def load_strategy_params(config: StrategyConfig, strategy_id: str) -> dict[str, 
     params_file = params_file.replace("{date}", today_str)
 
     # 构建完整路径
-    app_config = get_config_loader()._load_app_config()
-    csv_path = os.path.join(app_config.paths.params, params_file)
+    if params_dir is None:
+        app_config = get_config_loader()._load_app_config()
+        params_dir = app_config.paths.params
+    csv_path = os.path.join(params_dir, params_file)
 
     # 加载CSV参数（使用TTLCache自动过期，默认5分钟）
     csv_data = load_csv_file(csv_path)

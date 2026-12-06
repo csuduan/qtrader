@@ -31,6 +31,7 @@ from qtrader.utils.config_loader import AccountConfig, AppConfig, get_config_loa
 from qtrader.utils.db_url import build_async_db_url
 from qtrader.utils.logger import get_logger
 from qtrader.utils.params_loader import load_strategy_params
+from qtrader.utils.symbol_resolver import resolve_symbol
 
 logger = get_logger(__name__)
 
@@ -115,6 +116,8 @@ def collect_bar_subscriptions(
             params = strategy.params or load_strategy_params(strategy, strategy_id)
             symbol = params.get("symbol")
             if symbol:
+                # 主力连续代码（如IC999）按切换表解析为实际合约
+                symbol = resolve_symbol(str(symbol), date.today())
                 subs[(symbol, strategy.bar)] = None
 
     if app_config and app_config.subs and app_config.subs.subscribe_bars:
