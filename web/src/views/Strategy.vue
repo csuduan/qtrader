@@ -96,7 +96,7 @@
                     </div>
                   </div>
                 </template>
-                <el-tag :type="row.signal.side > 0 ? 'danger' : 'primary'" size="small">
+                <el-tag :type="getSignalTagType(row.signal)" size="small">
                   {{ row.signal.side > 0 ? '多' : '空' }}
                 </el-tag>
               </el-tooltip>
@@ -134,7 +134,7 @@ import { useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { useStore } from '@/stores'
 import { strategyApi } from '@/api'
-import type { StrategyRes } from '@/types'
+import type { StrategyRes, StrategySignalData } from '@/types'
 
 // 扩展 StrategyRes 类型，添加 toggleLoading 属性
 interface StrategyWithLoading extends StrategyRes {
@@ -168,6 +168,12 @@ function navigateToDetails(strategyId: string) {
 
 function isPositionMismatch(row: StrategyRes): boolean {
   return (row.pos_long - row.pos_short) !== (row.signal_pos_net ?? 0)
+}
+
+function getSignalTagType(signal: StrategySignalData): string {
+  // 已完结信号显示为灰色
+  if (signal.status === '已结束') return 'info'
+  return signal.side > 0 ? 'danger' : 'primary'
 }
 
 function getExitReasonText(reason: string | undefined): string {
