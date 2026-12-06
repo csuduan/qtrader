@@ -646,6 +646,7 @@ export interface UpdateStrategyPositionRequest {
 
 /** 指标走势数据点（当日M1 bar，指标序列值仅在对应时点非空） */
 export interface IndicatorBar {
+  /** HH:MM；数据跨多日时为 "MM-DD HH:MM" */
   time: string
   open: number
   high: number
@@ -683,6 +684,7 @@ export interface AsymSummary {
 
 /** 信号开/结束事件 */
 export interface IndicatorEvent {
+  /** HH:MM；数据跨多日时为 "MM-DD HH:MM" */
   time: string
   type: 'ENTRY' | 'EXIT'
   side: number

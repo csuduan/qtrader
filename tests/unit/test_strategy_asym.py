@@ -201,6 +201,28 @@ class TestAsymSignal:
         # IC阈值+0.004/-0.006，该值在区间内无信号
         assert strategy._today_signal == 0
 
+    def test_init_resolves_main_contract_symbol(
+        self, strategy: AsymStrategy, tmp_path, monkeypatch: pytest.MonkeyPatch
+    ):
+        """参数symbol为主力连续代码（IC999）时，init按切换表解析为实际合约，原始参数不改写"""
+        table = tmp_path / "main_contract.csv"
+        table.write_text(
+            "品种,交易日,主力合约\nIC,2026-11-20,IC2612\n",
+            encoding="utf-8",
+        )
+
+        class _FakeLoader:
+            def main_contract_table_path(self):
+                return table
+
+        monkeypatch.setattr(
+            "qtrader.utils.symbol_resolver.get_config_loader", lambda: _FakeLoader()
+        )
+        strategy.config.params["symbol"] = "IC999"
+        start_day(strategy, DAY1)
+        assert strategy.symbol == "IC2612"
+        assert strategy.param.symbol == "IC999"  # 原始连续代码保留，次日init重新解析
+
     def test_long_and_short_signal(self, strategy: AsymStrategy):
         start_day(strategy, DAY1)
         feed_long_morning(strategy, DAY1)
@@ -652,6 +674,45 @@ class TestAsymIndicatorCollect:
         assert summary["decided"] is True
         assert summary["signal"] == 0
         assert "数据不足" in summary["reason"]
+
+    def test_replay_segments_keep_indicator_history(self, strategy: AsymStrategy):
+        """分段回放：首段重置采集器，后续段保留前段bars/events，两日行情连续展示"""
+        # 回放前采集器中是实时当日（DAY2）数据
+        start_day(strategy, DAY2)
+        feed_long_morning(strategy, DAY2)
+        assert len(strategy.indicator_mgr.bars) > 0
+
+        # 回放首段（昨日）：重置，实时数据清除
+        strategy._replaying = True
+        start_day(strategy, DAY1)
+        assert strategy.indicator_mgr.bars == []
+        feed_long_morning(strategy, DAY1)
+        feed_roll_bar(strategy, DAY1)
+        day1_bars = len(strategy.indicator_mgr.bars)
+        assert day1_bars > 0
+
+        # 回放次段（当日）：保留昨日数据，继续追加
+        start_day(strategy, DAY2)
+        feed_long_morning(strategy, DAY2)
+        feed_roll_bar(strategy, DAY2)
+        d = strategy.get_indicators()
+        assert d["trading_day"] == "2026-11-24"  # 快照口径为当日
+        assert len(d["bars"]) == day1_bars + MORNING_BARS + 1
+        # 跨多日导出：time带日期前缀以区分同一天的时刻
+        assert d["bars"][0]["time"] == "11-23 09:30"  # 昨日早盘起
+        assert d["bars"][day1_bars - 1]["time"] == "11-23 14:44"
+        assert d["bars"][day1_bars]["time"] == "11-24 09:30"
+        # 事件跨段保留：昨日建仓 + 今日建仓 + 今日纸面结转退出
+        assert [(e["type"], e["time"]) for e in d["events"]] == [
+            ("ENTRY", "11-23 14:44"),
+            ("ENTRY", "11-24 14:44"),
+            ("EXIT", "11-24 14:44"),
+        ]
+
+        # 实时init（非回放）照常重置
+        strategy._replaying = False
+        start_day(strategy, DAY3)
+        assert strategy.indicator_mgr.bars == []
 
 
 @pytest.mark.unit

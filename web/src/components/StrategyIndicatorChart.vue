@@ -137,14 +137,25 @@ function fmtEventTime(type: 'ENTRY' | 'EXIT'): string {
   return list.length ? list.map((e) => e.time).join(',') : '—'
 }
 
-/** 找 >= t 的最近bar时间（markLine/markArea 的 category 必须精确命中） */
+/** 找 >= t 的最近bar时间（markLine/markArea 的 category 必须精确命中；多日数据标签带"MM-DD "前缀，按时刻后缀比较） */
 function nearestTime(times: string[], t: string | undefined): string | null {
   if (!t) return null
   const hm = t.slice(0, 5)
   for (const x of times) {
-    if (x >= hm) return x
+    if (x.slice(-5) >= hm) return x
   }
   return null
+}
+
+/** 按日分组时间标签（多日数据标签形如"MM-DD HH:MM"，单日无前缀归为一组） */
+function groupTimesByDay(times: string[]): string[][] {
+  const days = new Map<string, string[]>()
+  for (const x of times) {
+    const day = x.slice(0, -6)
+    if (!days.has(day)) days.set(day, [])
+    days.get(day)!.push(x)
+  }
+  return [...days.values()]
 }
 
 async function load() {
@@ -441,18 +452,29 @@ function buildAsymOption(d: StrategyIndicators): echarts.EChartsOption {
       })
     }
   }
-  const rollX = nearestTime(times, d.params.roll_time)
-  if (rollX) {
-    markLines.push({
-      xAxis: rollX,
-      lineStyle: { color: '#409eff', type: 'dashed' },
-      label: { formatter: '换仓', fontSize: 10 },
-    })
+  // 换仓时点竖线：多日数据每日各一条
+  const dayGroups = groupTimesByDay(times)
+  for (const dayTimes of dayGroups) {
+    const rollX = nearestTime(dayTimes, d.params.roll_time)
+    if (rollX) {
+      markLines.push({
+        xAxis: rollX,
+        lineStyle: { color: '#409eff', type: 'dashed' },
+        label: { formatter: '换仓', fontSize: 10 },
+      })
+    }
   }
 
-  // 早盘窗口高亮
-  const winStart = nearestTime(times, d.params.morning_start)
-  const winEnd = nearestTime(times, d.params.morning_end)
+  // 早盘窗口高亮：多日数据每日各一段
+  const winAreas = dayGroups
+    .map((dayTimes): [{ name: string; xAxis: string }, { xAxis: string }] | null => {
+      const winStart = nearestTime(dayTimes, d.params.morning_start)
+      const winEnd = nearestTime(dayTimes, d.params.morning_end)
+      return winStart && winEnd
+        ? [{ name: '早盘窗口', xAxis: winStart }, { xAxis: winEnd }]
+        : null
+    })
+    .filter((a) => a !== null)
 
   // ASYM阈值线（右轴，markLine不参与自适应需扩展轴范围）
   const longThr = d.params.asym_long_thr ?? 0
@@ -507,12 +529,12 @@ function buildAsymOption(d: StrategyIndicators): echarts.EChartsOption {
         },
         markLine: { silent: true, symbol: 'none', data: markLines },
         markArea:
-          winStart && winEnd
+          winAreas.length
             ? {
                 silent: true,
                 itemStyle: { color: 'rgba(64, 158, 255, 0.06)' },
                 label: { show: true, position: 'insideTop', fontSize: 10, color: '#909399' },
-                data: [[{ name: '早盘窗口', xAxis: winStart }, { xAxis: winEnd }]],
+                data: winAreas,
               }
             : undefined,
       },

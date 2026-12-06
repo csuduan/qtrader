@@ -133,11 +133,16 @@ class AsymStrategy(BaseStrategy):
         self.param: AsymParam = AsymParam(**self.config.params)
         # 平仓动态平今规避（账户有当日同向今仓时锁仓，否则直接平平昨）
         self.param.lock_position = True
-        self.symbol = self.param.symbol
+        self.symbol = self._resolve_param_symbol(self.param.symbol)
         self.volume = self.param.volume
 
         self._resolve_thresholds()
         self._reset_day_state()
+        # 分段回放的后续段保留前段指标数据（两日行情连续展示）；
+        # 回放首段（采集器仍是回放前的当日数据）与实时init照常重置
+        keep_history = self._replaying and self.indicator_mgr.trading_day < trading_day.strftime(
+            "%Y-%m-%d"
+        )
         self.indicator_mgr.reset(
             trading_day,
             self.symbol,
@@ -149,6 +154,7 @@ class AsymStrategy(BaseStrategy):
                 "morning_end": MORNING_END_BAR.strftime("%H:%M"),
                 "roll_time": ROLL_BAR.strftime("%H:%M"),
             },
+            keep_history=keep_history,
         )
         self._load_signals()
 
@@ -331,6 +337,7 @@ class AsymStrategy(BaseStrategy):
                 sig.side,
                 bar.close_price,
                 sig.entry_reason,
+                bar.datetime.strftime("%m-%d"),
             )
             logger.info(f"策略 [{self.strategy_id}] 新建信号: {sig}")
 
@@ -385,7 +392,12 @@ class AsymStrategy(BaseStrategy):
         old.exit_price = price
         old.exit_reason = self._roll_exit_reason(old)
         self.indicator_mgr.record_event(
-            bar.datetime.strftime("%H:%M"), "EXIT", old.side, price, old.exit_reason
+            bar.datetime.strftime("%H:%M"),
+            "EXIT",
+            old.side,
+            price,
+            old.exit_reason,
+            bar.datetime.strftime("%m-%d"),
         )
         logger.info(
             f"策略 [{self.strategy_id}] 同向换仓纸面结转{pv}手: 旧={old.signal_id} 新={new.signal_id}"
@@ -425,7 +437,12 @@ class AsymStrategy(BaseStrategy):
                 sig.exit_price = exit_price
                 sig.exit_reason = self._roll_exit_reason(sig)
                 self.indicator_mgr.record_event(
-                    bar.datetime.strftime("%H:%M"), "EXIT", sig.side, exit_price, sig.exit_reason
+                    bar.datetime.strftime("%H:%M"),
+                    "EXIT",
+                    sig.side,
+                    exit_price,
+                    sig.exit_reason,
+                    bar.datetime.strftime("%m-%d"),
                 )
                 logger.info(f"策略 [{self.strategy_id}] 信号换仓退出: {sig}")
             cmds = self._build_exit_cmds(sig, remaining)

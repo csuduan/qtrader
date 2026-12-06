@@ -272,7 +272,7 @@ class TestHvModeIndicatorCollect:
         assert "顺势" in hv["reason"]
 
         assert d["events"] == [
-            {"time": "09:44", "type": "ENTRY", "side": 1, "price": 4720.0, "reason": ""}
+            {"time": "09:44", "date": "", "type": "ENTRY", "side": 1, "price": 4720.0, "reason": ""}
         ]
 
     def test_hv_block_reason_recorded(self, strategy: RsiStrategy):

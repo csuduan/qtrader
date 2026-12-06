@@ -26,17 +26,31 @@ class IndicatorManager:
         self.summary: dict[str, Any] = {}
         self.events: list[dict[str, Any]] = []
 
-    def reset(self, trading_day: datetime, symbol: str, mode: int, params: dict[str, Any]) -> None:
-        """重置采集器（策略init/回播时调用，随后由on_bar重建当日数据）"""
+    def reset(
+        self,
+        trading_day: datetime,
+        symbol: str,
+        mode: int,
+        params: dict[str, Any],
+        *,
+        keep_history: bool = False,
+    ) -> None:
+        """重置采集器（策略init/回播时调用，随后由on_bar重建当日数据）
+
+        Args:
+            keep_history: 分段回放的后续段保留前段的bars/events（跨日回放拼接完整行情），
+                判定快照（hv/summary）为当日口径，仍重置
+        """
         self.active = True
         self.trading_day = trading_day.strftime("%Y-%m-%d")
         self.symbol = symbol
         self.mode = mode
         self.params = params
-        self.bars = []
+        if not keep_history:
+            self.bars = []
+            self.events = []
         self.hv = {}
         self.summary = {}
-        self.events = []
 
     def clear(self) -> None:
         """清空数据并停用（换月等场景，待重新init后恢复采集）"""
@@ -59,6 +73,7 @@ class IndicatorManager:
             return
         point = {
             "time": bar.datetime.strftime("%H:%M"),
+            "date": bar.datetime.strftime("%m-%d"),
             "open": bar.open_price,
             "high": bar.high_price,
             "low": bar.low_price,
@@ -85,26 +100,41 @@ class IndicatorManager:
         self.summary.update(fields)
 
     def record_event(
-        self, t: str, event_type: str, side: int, price: float, reason: str = ""
+        self, t: str, event_type: str, side: int, price: float, reason: str = "", date: str = ""
     ) -> None:
-        """记录信号事件（ENTRY开信号/EXIT信号结束）"""
+        """记录信号事件（ENTRY开信号/EXIT信号结束），date供多日数据导出时拼接日期前缀"""
         if not self.active:
             return
         self.events.append(
-            {"time": t, "type": event_type, "side": side, "price": price, "reason": reason}
+            {
+                "time": t,
+                "date": date,
+                "type": event_type,
+                "side": side,
+                "price": price,
+                "reason": reason,
+            }
         )
 
     def to_dict(self) -> dict[str, Any] | None:
-        """导出指标数据（未初始化返回None）"""
+        """导出指标数据（未初始化返回None）；跨多日时time带日期前缀以区分同一天的时刻"""
         if not self.active:
             return None
+        bars: list[dict[str, Any]] = self.bars
+        events: list[dict[str, Any]] = self.events
+        if len({p["date"] for p in self.bars}) > 1:
+            bars = [{**p, "time": f"{p['date']} {p['time']}"} for p in self.bars]
+            events = [
+                {**e, "time": f"{e['date']} {e['time']}"} if e.get("date") else e
+                for e in self.events
+            ]
         return {
             "trading_day": self.trading_day,
             "symbol": self.symbol,
             "mode": self.mode,
             "params": self.params,
-            "bars": self.bars,
+            "bars": bars,
             "hv": self.hv or None,
             "summary": self.summary or None,
-            "events": self.events,
+            "events": events,
         }
