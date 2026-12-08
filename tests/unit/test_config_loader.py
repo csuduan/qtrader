@@ -9,11 +9,7 @@ ConfigLoader 单元测试
 - 单例模式
 """
 
-import os
-from datetime import time
 from pathlib import Path
-from typing import Any, Dict
-from unittest.mock import Mock, patch
 
 import pytest
 import yaml
@@ -510,6 +506,31 @@ class TestConfigLoader:
         assert config.subs.subscribe_symbols == ["IC2612", "IM2612"]
         assert config.subs.subscribe_bars == ["IC2612-M1", "IM2612-M5"]
 
+    def test_load_config_resolves_subs_magic_symbols_from_params_dir(
+        self, temp_config_dir, sample_config_yaml
+    ):
+        """未配置main_contract_table时，切换表默认取paths.params目录下的main_contract.csv"""
+        params_dir = temp_config_dir / "params"
+        params_dir.mkdir()
+        (params_dir / "main_contract.csv").write_text(
+            "品种,交易日,主力合约\nIM,2026-01-05,IM2612\n", encoding="utf-8"
+        )
+        sample_config_yaml["paths"]["params"] = str(params_dir)
+        sample_config_yaml["subs"] = {
+            "subscribe_symbols": ["IM999"],
+            "subscribe_bars": ["IM999-M1"],
+        }
+        config_file = temp_config_dir / "config.yaml"
+        with open(config_file, "w", encoding="utf-8") as f:
+            yaml.dump(sample_config_yaml, f)
+
+        loader = ConfigLoader(config_dir=str(temp_config_dir))
+        config = loader.load_config()
+
+        assert config.subs.subscribe_symbols == ["IM2612"]
+        assert config.subs.subscribe_bars == ["IM2612-M1"]
+        assert loader.main_contract_table_path() == params_dir / "main_contract.csv"
+
     def test_load_account_config_resolves_params_file(
         self, temp_config_dir, sample_config_yaml, sample_account_yaml
     ):
@@ -896,14 +917,7 @@ paths:
 
         content = config_file.read_text(encoding="utf-8")
         assert content == (
-            "# 全局配置\n"
-            "account_ids:\n"
-            "  - DQ\n"
-            "  - RF\n"
-            "  - WY\n"
-            "\n"
-            "paths:\n"
-            "  logs: /data/logs\n"
+            "# 全局配置\naccount_ids:\n  - DQ\n  - RF\n  - WY\n\npaths:\n  logs: /data/logs\n"
         )
 
     def test_remove_account_id(self, temp_config_dir):

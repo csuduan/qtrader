@@ -81,7 +81,8 @@ class PathsConfig(BaseModel):
     strategy: str = "./data/strategy"
     # 账户配置文件（account-{ID}.yaml）目录，默认与config.yaml同目录
     accounts: str | None = None
-    # 主力切换表CSV路径（品种、交易日、主力合约），相对路径基于config.yaml目录
+    # 主力切换表CSV路径（品种、交易日、主力合约），相对路径基于config.yaml目录；
+    # 未配置时默认取 params 目录下的 main_contract.csv
     main_contract_table: str | None = None
 
 
@@ -473,13 +474,8 @@ class ConfigLoader:
         """
         from qtrader.utils.symbol_resolver import resolve_symbol
 
-        table = app_config.paths.main_contract_table
-        if table:
-            path = Path(table)
-            # 显式传路径：避免resolve_symbol回查配置造成递归加载
-            table_path = str(path if path.is_absolute() else self.config_dir / path)
-        else:
-            table_path = ""
+        # 显式传路径：避免resolve_symbol回查配置造成递归加载
+        table_path = str(self._switch_table_path(app_config.paths))
         today = date.today()
         subs = app_config.subs
         subs.subscribe_symbols = [
@@ -506,21 +502,26 @@ class ConfigLoader:
             accounts = None
         return Path(accounts) if accounts else self.config_dir
 
+    def _switch_table_path(self, paths: PathsConfig) -> Path:
+        """主力切换表路径：优先 paths.main_contract_table，未配置时取 params 目录下的 main_contract.csv"""
+        table = paths.main_contract_table
+        if table:
+            path = Path(table)
+            return path if path.is_absolute() else self.config_dir / path
+        return Path(paths.params) / "main_contract.csv"
+
     def main_contract_table_path(self) -> Path | None:
         """
-        主力切换表CSV路径（paths.main_contract_table，相对路径基于config.yaml目录）
+        主力切换表CSV路径（显式配置的相对路径基于config.yaml目录，未配置时回退params目录）
 
         Returns:
-            切换表路径，未配置或config.yaml缺失时返回None
+            切换表路径，config.yaml缺失时返回None
         """
         try:
-            table = self._load_app_config().paths.main_contract_table
+            paths = self._load_app_config().paths
         except FileNotFoundError:
             return None
-        if not table:
-            return None
-        path = Path(table)
-        return path if path.is_absolute() else self.config_dir / path
+        return self._switch_table_path(paths)
 
     def _load_account_config(self, account_id: str) -> AccountConfig:
         """

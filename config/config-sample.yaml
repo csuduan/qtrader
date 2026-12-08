@@ -10,7 +10,7 @@ paths:
   export: "/opt/data/qtrader/export"
   strategy: "/opt/data/qtrader/strategy"  # 策略缓存目录（按账户分子目录，每策略一个JSON）
   # accounts: "/opt/data/qtrader/accounts"  # 账户配置文件目录（account-{ID}.yaml），默认与config.yaml同目录
-  # main_contract_table: "/opt/data/qtrader/main_contract.csv"  # 主力切换表CSV（列：品种、交易日、主力合约），策略参数可用IC999占位主力合约
+  # main_contract_table: "/opt/data/qtrader/main_contract.csv"  # 主力切换表CSV（列：品种、交易日、主力合约），策略参数可用IC999占位主力合约；未配置时默认取 params 目录下的 main_contract.csv
 
 # 全局告警配置
 alert:
