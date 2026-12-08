@@ -246,6 +246,10 @@ class OrderCmdExecutor:
         Args:
             cmd: OrderCmd 实例
         """
+        # 引擎暂停（人工暂停/回播）：空跑挂起不报单不撤单，
+        # 避免"交易已暂停"被误记为报单被拒而触发策略自动停开
+        if cmd.freeze_if_paused(self._trading_engine.paused, datetime.now()):
+            return
         # 获取待下单请求（传递持仓信息）
         req = cmd.trig()
         if not req:

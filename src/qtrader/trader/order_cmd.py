@@ -235,6 +235,7 @@ class OrderCmd:
         self._left_retry_times = 0  # 剩余重试次数
         self._last_cancel_time: datetime | None = None  # 上次发出撤单请求时间
         self._session_pause_started: datetime | None = None  # 非交易时段空跑起始时刻
+        self._engine_pause_started: datetime | None = None  # 引擎暂停空跑起始时刻
         # 拆单策略
         self._strategy: BaseSplitStrategy | None = None
 
@@ -260,6 +261,35 @@ class OrderCmd:
         # 获取新的拆单
         self._cur_split_order = self._strategy.get_next()
         return self._cur_split_order
+
+    def freeze_if_paused(self, paused: bool, now: datetime) -> bool:
+        """
+        引擎暂停（人工暂停/回播）时冻结指令：空跑挂起不报单不撤单，
+        恢复后把暂停时长从计时窗口剔除（总超时/报单间隔/撤单节流冻结）
+
+        Args:
+            paused: 交易引擎是否处于暂停状态
+            now: 当前时刻
+
+        Returns:
+            是否处于冻结态（True=本轮应跳过trig）
+        """
+        if paused:
+            if self._engine_pause_started is None:
+                self._engine_pause_started = now
+                logger.info(f"引擎暂停，指令空跑等待: {self.cmd_id} {self.symbol}")
+            return True
+        if self._engine_pause_started is not None:
+            delta = now - self._engine_pause_started
+            if self.started_at is not None:
+                self.started_at += delta
+            if self._last_order_time is not None:
+                self._last_order_time += delta
+            if self._last_cancel_time is not None:
+                self._last_cancel_time += delta
+            self._engine_pause_started = None
+            logger.info(f"引擎恢复，指令继续执行: {self.cmd_id} {self.symbol}")
+        return False
 
     def trig(self) -> (OrderRequest | OrderData) | None:
         """

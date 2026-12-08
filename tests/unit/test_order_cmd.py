@@ -322,6 +322,44 @@ def test_order_cmd_canceling_not_stuck_after_cancel_rejected():
     assert cmd.is_finished
 
 
+def test_order_cmd_freeze_if_paused():
+    """引擎暂停冻结：空跑挂起，恢复后把暂停时长从计时窗口剔除"""
+    cmd = OrderCmd(
+        symbol="SHFE.rb2505",
+        direction=Direction.BUY,
+        offset=Offset.OPEN,
+        volume=10,
+    )
+    cmd.status = OrderCmdStatus.RUNNING
+    now = datetime.now()
+    cmd.started_at = now
+
+    # 暂停：冻结，记录起始时刻
+    assert cmd.freeze_if_paused(True, now) is True
+    assert cmd._engine_pause_started == now
+    # 持续暂停：保持冻结，起始时刻不刷新
+    assert cmd.freeze_if_paused(True, now + timedelta(minutes=5)) is True
+    assert cmd._engine_pause_started == now
+
+    # 恢复：解冻，计时起点剔除暂停时长
+    resumed = now + timedelta(minutes=10)
+    assert cmd.freeze_if_paused(False, resumed) is False
+    assert cmd._engine_pause_started is None
+    assert cmd.started_at == now + timedelta(minutes=10)
+
+    # 未暂停过的指令：直接放行，不改计时
+    cmd2 = OrderCmd(
+        symbol="SHFE.rb2505",
+        direction=Direction.BUY,
+        offset=Offset.OPEN,
+        volume=10,
+    )
+    cmd2.status = OrderCmdStatus.RUNNING
+    cmd2.started_at = now
+    assert cmd2.freeze_if_paused(False, resumed) is False
+    assert cmd2.started_at == now
+
+
 def test_order_cmd_session_pause_idle_run(monkeypatch):
     """盘中非交易时段空跑：不报单、不消耗报单次数、冻结总超时，时段恢复后继续
 

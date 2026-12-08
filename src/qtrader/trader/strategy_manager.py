@@ -393,8 +393,9 @@ class StrategyManager:
         3. 按交易日分段回放（日内策略仅当日，隔夜策略含上一交易日）：
            每段init重置日界状态，回放该日bar；回放期间报单被抑制
            （_replaying），重算的信号经孤儿持仓认领对齐既有仓位
-        4. 回放结束刷盘缓存，恢复策略交易
-        5. 按最终台账统一补差（追平既有持仓，只补真实缺额）
+        4. 回放结束刷盘缓存，恢复策略启用态；引擎仍处人工确认前的暂停态，
+           补差不在此执行（报单必被拒），推迟到恢复交易后由tick驱动的
+           execute_signals收敛
 
         Args:
             strategy: 要回播的策略
@@ -439,10 +440,8 @@ class StrategyManager:
             logger.info(
                 f"策略 [{strategy_id}] K线回播完成,回放{len(days)}个交易日共{total_bars}根bar"
             )
-            # 4. 解除回放抑制，按最终台账统一补差（回放期被抑制的真实缺额在此补发）
-            strategy._replaying = False
-            await strategy.execute_signals()
-
+            # 4. 不在回播收尾补差：引擎仍处人工确认前的暂停态，报单必被拒；
+            # 恢复交易后由tick驱动的execute_signals按最终台账收敛补差
             return True
 
         except Exception:
@@ -459,7 +458,10 @@ class StrategyManager:
         回播所有有效策略行情
 
         对所有启用的策略执行回播操作，用于系统启动后或每日开盘后
-        将历史K线数据回播给策略，使其能够建立技术指标等状态
+        将历史K线数据回播给策略，使其能够建立技术指标等状态。
+        回播期间暂停交易，结束后保持暂停（不自动resume）：
+        由人工确认信号台账后手动恢复交易，恢复后由tick驱动的
+        execute_signals按最终台账收敛补差
 
         Returns:
             dict: {"success": bool, "replayed_count": int, "message": str}
@@ -489,6 +491,9 @@ class StrategyManager:
             logger.info(
                 f"所有策略回播完成，成功回播 {replayed_count} 个策略，"
                 f"跳过停用策略 {skipped_count} 个"
+            )
+            logger.warning(
+                "回播结束，交易保持暂停：请人工确认信号台账后恢复交易，恢复后由tick驱动自动补差"
             )
 
             return {

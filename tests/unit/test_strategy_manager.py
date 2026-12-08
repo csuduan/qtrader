@@ -530,7 +530,7 @@ class TestReplay:
 
     @pytest.mark.asyncio
     async def test_replay_enabled_strategy(self, manager, engine):
-        """启用中的策略：暂停 -> 清信号 -> 初始化 -> 回放当日bar -> 补差 -> 恢复启用"""
+        """启用中的策略：暂停 -> 清信号 -> 初始化 -> 回放当日bar -> 恢复启用（补差推迟到恢复交易后tick驱动）"""
         self._prepare(manager, engine)
         s = self._strategy("on", enabled=True)
 
@@ -541,8 +541,8 @@ class TestReplay:
         assert s.on_bar.await_count == 2
         # 回播结束刷盘：推演出的信号随缓存落盘
         s.save_state.assert_called_once()
-        # 回放结束后按最终台账统一补差
-        s.execute_signals.assert_awaited_once()
+        # 回播收尾不再立即补差（引擎仍处人工确认前的暂停态，报单必被拒）
+        s.execute_signals.assert_not_awaited()
         assert s._replaying is False
         # 内部暂停/恢复不写缓存（persist=False），重启后不保留回播暂停态
         assert s.enable_calls == [(False, False), (True, False)]
@@ -564,7 +564,7 @@ class TestReplay:
         assert manager.load_hist_bars.await_count == 2
         assert s.on_bar.await_count == 4  # 每日2根
         assert s.save_state.call_count == 2  # 段末各落盘一次
-        s.execute_signals.assert_awaited_once()
+        s.execute_signals.assert_not_awaited()
 
     @pytest.mark.asyncio
     async def test_replay_skips_disabled_strategy(self, manager, engine):

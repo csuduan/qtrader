@@ -217,6 +217,8 @@ class BaseStrategy:
 
         # 信号列表（一个策略可有多条信号，如ASYM批次叠仓）
         self.signals: list[Signal] = []
+        # 已警告过的过期入场中信号（execute_signals每tick调用，同一信号只警告一次）
+        self._stale_entry_warned: set[str] = set()
 
         # 暂停状态
         self.opening_paused: bool = False
@@ -881,10 +883,13 @@ class BaseStrategy:
         """
         信号台账执行引擎（支持锁仓模式）：按信号剩余手数发单——
         未退出信号补建仓（锁仓下优先激活反向腿），已退出信号补退出（锁仓下反向开仓），
-        每信号互斥（有进行中指令则跳过），未完成部分下次调用自动重试
+        每信号互斥（有进行中指令则跳过），未完成部分下次调用自动重试。
+        入场日期早于今日且仍入场中的信号不自动补入场（入场基准时点已过），
+        需人工交易后通过前端编辑实际入场手数对齐台账
         """
         if self.param is None:
             return
+        today = self._today_str()
         for sig in self.signals:
             if self._has_pending_signal_cmd(sig.signal_id):
                 continue
@@ -895,6 +900,15 @@ class BaseStrategy:
             else:
                 remaining = abs(sig.entry_volume) - sig.entry_filled_volume
                 if remaining > 0:
+                    if today and sig.entry_date and sig.entry_date < today:
+                        if sig.signal_id not in self._stale_entry_warned:
+                            self._stale_entry_warned.add(sig.signal_id)
+                            logger.warning(
+                                f"策略 [{self.strategy_id}] 信号 {sig.signal_id} 入场日期为 "
+                                f"{sig.entry_date}（早于今日）且仍入场中，不自动补入场；"
+                                f"如需建仓请人工交易后通过前端调整实际入场手数"
+                            )
+                        continue
                     await self.send_order_cmds(self._build_entry_cmds(sig, remaining))
 
     async def close_stale_positions(self) -> None:
@@ -1102,7 +1116,7 @@ class BaseStrategy:
 
     # ==================== 交易接口 ====================
     async def send_order_cmds(self, cmds: list[OrderCmd]) -> None:
-        """发送报单指令（支持多指令）；回放期间抑制发单，由回放结束后的补差统一处理"""
+        """发送报单指令（支持多指令）；回放期间抑制发单，恢复交易后由tick驱动的execute_signals统一补差"""
         if self.param is None:
             logger.error(f"策略 [{self.strategy_id}] 的参数未初始化")
             return

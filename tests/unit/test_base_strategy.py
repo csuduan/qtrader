@@ -790,6 +790,40 @@ class TestBaseStrategyExecuteSignals:
         assert order_cmd.offset == Offset.CLOSE
         assert order_cmd.volume == 2
 
+    @pytest.mark.asyncio
+    async def test_execute_signals_stale_entry_no_auto_open(self, strategy: BaseStrategy):
+        """入场日期早于今日且仍入场中的信号不自动补入场，重复调用只警告一次"""
+        await strategy.init(datetime(2026, 11, 30))
+        strategy.signal = Signal(signal_id="s1", entry_date="2026-11-29", entry_volume=2)
+
+        await strategy.execute_signals()
+        await strategy.execute_signals()
+
+        strategy.strategy_manager.send_order_cmd.assert_not_awaited()
+        assert strategy._stale_entry_warned == {"s1"}
+
+    @pytest.mark.asyncio
+    async def test_execute_signals_stale_entry_exit_still_works(self, strategy: BaseStrategy):
+        """过期入场信号不补入场，但已触发退出的过期信号仍正常补退出"""
+        await strategy.init(datetime(2026, 11, 30))
+        strategy.signals = [
+            Signal(signal_id="stale", entry_date="2026-11-29", entry_volume=1),
+            Signal(
+                signal_id="exit",
+                entry_date="2026-11-29",
+                entry_volume=1,
+                entry_filled_volume=1,
+                exit_date="2026-11-30",
+            ),
+        ]
+
+        await strategy.execute_signals()
+
+        strategy.strategy_manager.send_order_cmd.assert_awaited_once()
+        order_cmd = strategy.strategy_manager.send_order_cmd.call_args[0][1]
+        assert order_cmd.signal_id == "exit"
+        assert order_cmd.offset == Offset.CLOSE
+
 
 # ==================== TestDynamicCloseDecision ====================
 

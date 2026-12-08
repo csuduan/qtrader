@@ -24,6 +24,7 @@ def make_executor():
     mock_event_engine = MagicMock(spec=AsyncEventEngine)
     mock_trading_engine = MagicMock()
     mock_trading_engine.get_contract.return_value = None
+    mock_trading_engine.paused = False
     executor = OrderCmdExecutor(mock_event_engine, mock_trading_engine)
     return executor, mock_event_engine, mock_trading_engine
 
@@ -367,6 +368,40 @@ def test_executor_process_cmd_cancel_not_accepted_keeps_retryable():
 
     mock_trading_engine.cancel_order.assert_called_once_with("order-timeout")
     assert order.canceled is False  # 未受理不得标记已撤
+
+
+def test_executor_process_cmd_freeze_while_engine_paused():
+    """引擎暂停（人工暂停/回播）：指令空跑挂起不报单，恢复后继续执行且冻结超时时长"""
+    from datetime import datetime, timedelta
+
+    executor, _, mock_trading_engine = make_executor()
+    mock_trading_engine.insert_order.return_value = MagicMock(order_id="order-123")
+
+    cmd = OrderCmd(
+        symbol="SHFE.rb2505",
+        direction=Direction.BUY,
+        offset=Offset.OPEN,
+        volume=10,
+        price=3500.0,
+        max_volume_per_order=10,
+        order_interval=0.1,
+    )
+    executor.register(cmd)
+
+    # 暂停期间：不报单、不终结（避免"交易已暂停"被误记为报单被拒）
+    mock_trading_engine.paused = True
+    executor._process_cmd(cmd)
+    mock_trading_engine.insert_order.assert_not_called()
+    assert cmd.is_active and cmd._engine_pause_started is not None
+
+    # 恢复后：正常报单，started_at 剔除暂停时长
+    started_at = cmd.started_at
+    cmd._engine_pause_started = datetime.now() - timedelta(minutes=10)
+    mock_trading_engine.paused = False
+    executor._process_cmd(cmd)
+    mock_trading_engine.insert_order.assert_called_once()
+    assert cmd._engine_pause_started is None
+    assert started_at is not None and cmd.started_at >= started_at + timedelta(minutes=10)
 
 
 def test_executor_pass_position_to_cmd():

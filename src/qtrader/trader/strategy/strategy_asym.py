@@ -40,7 +40,7 @@ from typing import Any
 
 from pydantic import Field
 
-from qtrader.models.object import BarData
+from qtrader.models.object import BarData, TickData
 from qtrader.trader.strategy.base_strategy import BaseParam, BaseStrategy, Signal, SignalStatus
 from qtrader.trader.strategy.indicator_mgr import IndicatorManager
 from qtrader.utils.config_loader import StrategyConfig
@@ -191,6 +191,12 @@ class AsymStrategy(BaseStrategy):
         """今日已建的信号（每交易日最多一条）"""
         today = self._today_str()
         return next((s for s in self.signals if s.entry_date == today), None)
+
+    async def on_tick(self, tick: TickData) -> None:
+        """Tick行情回调：信号执行引擎逐tick向信号目标收敛（与RSI一致；恢复交易后的回播补差经此触发）"""
+        if tick.symbol != self.symbol:
+            return
+        await self.execute_signals()
 
     async def on_bar(self, bar: BarData) -> None:
         """K线行情回调（仅接收当前主力合约bar）"""

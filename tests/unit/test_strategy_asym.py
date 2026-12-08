@@ -495,6 +495,34 @@ class TestReplayAndIdempotency:
         assert len(signals) == 1
         assert signals[0]["entry_filled_volume"] == 0  # 报单被抑制，未成交
 
+    def test_on_tick_converges_after_replay(self, strategy: AsymStrategy):
+        """回放补信号后，恢复交易收到tick即触发补差（与RSI一致）；异合约tick忽略"""
+        from qtrader.models.object import Exchange, TickData
+
+        def tick(symbol: str) -> TickData:
+            return TickData(
+                symbol=symbol,
+                exchange=Exchange.CFFEX,
+                datetime=DAY1.replace(hour=14, minute=45),
+                last_price=6000.0,
+            )
+
+        start_day(strategy, DAY1)
+        strategy._replaying = True
+        feed_long_morning(strategy, DAY1)
+        feed_roll_bar(strategy, DAY1)
+        assert sent_cmds(strategy) == []
+
+        # 异合约tick忽略
+        asyncio.run(strategy.on_tick(tick("IM2612")))
+        assert sent_cmds(strategy) == []
+
+        # 恢复交易后首个本合约tick即补发入场指令
+        strategy._replaying = False
+        asyncio.run(strategy.on_tick(tick("IC2612")))
+        cmds = sent_cmds(strategy)
+        assert len(cmds) == 1 and cmds[0].offset == Offset.OPEN
+
     def test_clear_signals_for_replay_clears_all(self, strategy: AsymStrategy):
         """回播前清除：全部信号（含结转批次）删除，在途指令撤单"""
         start_day(strategy, DAY1)
