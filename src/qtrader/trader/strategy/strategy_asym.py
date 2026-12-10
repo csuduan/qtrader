@@ -52,6 +52,7 @@ logger = get_logger(__name__)
 MORNING_START_BAR = time(9, 30)  # 窗口首根（结束口径09:31）
 MORNING_END_BAR = time(11, 29)  # 窗口末根（结束口径11:30）
 MORNING_BARS = 120  # 早盘窗口完整M1根数
+MIN_MORNING_BARS = 110  # 早盘最低可判定根数：达到即通过，不足不新增批次（CTP行情偶发丢bar）
 ROLL_BAR = time(14, 44)  # 换仓触发bar（其收盘即14:45时点价）
 
 # 品种默认阈值：(做多阈值, 做空阈值幅度)
@@ -258,10 +259,10 @@ class AsymStrategy(BaseStrategy):
             logger.error(f"策略 [{self.strategy_id}] 阈值未配置，今日不新增批次")
             self.indicator_mgr.update_summary(decided=True, signal=0, reason="阈值未配置，无信号")
             return
-        if self._m_open is None or self._m_count < MORNING_BARS:
+        if self._m_open is None or self._m_count < MIN_MORNING_BARS:
             logger.warning(
                 f"策略 [{self.strategy_id}] 早盘数据不足"
-                f"({self._m_count}/{MORNING_BARS})，今日不新增批次"
+                f"({self._m_count}/{MORNING_BARS})，低于{MIN_MORNING_BARS}根，今日不新增批次"
             )
             self.indicator_mgr.update_summary(
                 decided=True,

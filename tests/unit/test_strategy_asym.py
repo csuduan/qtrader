@@ -1,7 +1,8 @@
 """
 ASYM 股指择时策略单元测试
 
-覆盖信号计算（ASYM公式、品种阈值、等于阈值不触发、数据不足不出信号）
+覆盖信号计算（ASYM公式、品种阈值、等于阈值不触发、早盘低于110根不出信号、
+110根以上按已有数据判定）
 与14:45换仓制验收场景：同向零交易、反向换仓、无信号退出、
 周末/节假日顺延、换月强制迁移、缺失旧合约退出价。
 """
@@ -17,6 +18,7 @@ from qtrader.models.object import BarData, Direction, Exchange, Offset
 from qtrader.trader.order_cmd import OrderCmd, OrderCmdStatus
 from qtrader.trader.strategy.base_strategy import BaseStrategy
 from qtrader.trader.strategy.strategy_asym import (
+    MIN_MORNING_BARS,
     MORNING_BARS,
     AsymStrategy,
     asym_side,
@@ -233,14 +235,32 @@ class TestAsymSignal:
         assert strategy._today_signal == -1
 
     def test_insufficient_morning_blocks(self, strategy: AsymStrategy):
-        """早盘数据不足120根不出信号"""
+        """早盘低于110根不新增批次"""
         start_day(strategy, DAY1)
         start = DAY1.replace(hour=9, minute=30)
-        for i in range(100):
+        for i in range(MIN_MORNING_BARS - 10):
             feed(strategy, start + timedelta(minutes=i), 6000.0, high=6030.0)
         feed_roll_bar(strategy, DAY1)
         assert strategy._today_signal == 0
         assert sent_cmds(strategy) == []
+
+    def test_partial_morning_passes(self, strategy: AsymStrategy):
+        """早盘110~119根校验通过，按已有数据判定"""
+        start_day(strategy, DAY1)
+        start = DAY1.replace(hour=9, minute=30)
+        for i in range(MIN_MORNING_BARS + 5):
+            feed(strategy, start + timedelta(minutes=i), 6000.0, high=6030.0)
+        feed_roll_bar(strategy, DAY1)
+        # O=6000 H=6030 L=6000 → ASYM=ln(6030/6000)≈+0.004988 > +0.004 → 做多
+        assert strategy._today_signal == 1
+        cmds = sent_cmds(strategy)
+        assert len(cmds) == 1
+        assert (cmds[0].symbol, cmds[0].direction, cmds[0].offset, cmds[0].volume) == (
+            "IC2612",
+            Direction.BUY,
+            Offset.OPEN,
+            1,
+        )
 
 
 @pytest.mark.unit
@@ -692,16 +712,27 @@ class TestAsymIndicatorCollect:
         assert "2026-11-23" in events[0]["reason"]
 
     def test_insufficient_morning_summary(self, strategy: AsymStrategy):
-        """早盘数据不足时快照记录原因，无信号"""
+        """早盘低于110根记录数据不足原因；110根以上按已有数据正常判定"""
         start_day(strategy, DAY1)
         start = DAY1.replace(hour=9, minute=30)
-        for i in range(100):
+        for i in range(MIN_MORNING_BARS - 10):
             feed(strategy, start + timedelta(minutes=i), 6000.0, high=6030.0)
         feed_roll_bar(strategy, DAY1)
         summary = strategy.get_indicators()["summary"]
         assert summary["decided"] is True
         assert summary["signal"] == 0
         assert "数据不足" in summary["reason"]
+
+        # 110~119根：校验通过，正常判定
+        start_day(strategy, DAY2)
+        start = DAY2.replace(hour=9, minute=30)
+        for i in range(MIN_MORNING_BARS + 5):
+            feed(strategy, start + timedelta(minutes=i), 6000.0, high=6030.0)
+        feed_roll_bar(strategy, DAY2)
+        summary = strategy.get_indicators()["summary"]
+        assert summary["decided"] is True
+        assert summary["signal"] == 1
+        assert "做多" in summary["reason"]
 
     def test_replay_segments_keep_indicator_history(self, strategy: AsymStrategy):
         """分段回放：首段重置采集器，后续段保留前段bars/events，两日行情连续展示"""
