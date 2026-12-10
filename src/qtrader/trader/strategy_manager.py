@@ -22,7 +22,7 @@ from qtrader.trader.strategy.base_strategy import BaseStrategy
 from qtrader.trader.trading_engine import TradingEngine
 from qtrader.utils.async_event_engine import AsyncEventEngine, EventTypes
 from qtrader.utils.bar_generator import MultiSymbolBarGenerator
-from qtrader.utils.config_loader import StrategyConfig
+from qtrader.utils.config_loader import StrategyConfig, get_config_loader
 from qtrader.utils.logger import get_logger
 from qtrader.utils.params_loader import load_strategy_params
 
@@ -35,10 +35,16 @@ logger = get_logger(__name__)
 class StrategyManager:
     """策略管理器"""
 
-    def __init__(self, strategies_config: dict[str, StrategyConfig], trading_engine: TradingEngine):
+    def __init__(
+        self,
+        strategies_config: dict[str, StrategyConfig],
+        trading_engine: TradingEngine,
+        account_id: str | None = None,
+    ):
         self.strategies_configs: dict[str, StrategyConfig] = strategies_config or {}
         self.strategies: dict[str, BaseStrategy] = {}
         self.trading_engine: TradingEngine = trading_engine
+        self.account_id: str | None = account_id
         self.subscribed_symbols: set[str] = set()
         # 订单ID -> 策略ID 的映射关系
         self.order_strategy_map: dict[str, str] = {}
@@ -280,11 +286,27 @@ class StrategyManager:
         return True
 
     async def reset_strategies(self) -> None:
-        """重置所有策略状态（按配置文件重载参数后写入策略缓存，重启不回退）"""
+        """重置所有策略状态（重读配置文件刷新参数后写缓存，重启不回退）"""
         _ = self.trading_engine.trading_day
+        self._refresh_yaml_params()
         for strategy in self.strategies.values():
             if await self.init_strategy(strategy):
                 strategy.save_state()
+
+    def _refresh_yaml_params(self) -> None:
+        """重读账户yaml刷新参数快照与params_file（盘中手改yaml后重置即生效；失败保留旧快照）"""
+        if not self.account_id:
+            return
+        try:
+            account = get_config_loader()._load_account_config(self.account_id)
+        except Exception:
+            logger.exception("账户 [{}] 重读配置刷新参数快照失败，保留启动时快照", self.account_id)
+            return
+        for name, config in self.strategies_configs.items():
+            fresh = account.strategies.get(name) if account.strategies else None
+            if fresh is not None:
+                config.yaml_params = dict(fresh.yaml_params)
+                config.params_file = fresh.params_file
 
     def settle_positions(self) -> None:
         """结算所有持仓"""

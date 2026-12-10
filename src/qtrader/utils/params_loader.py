@@ -48,7 +48,7 @@ def load_strategy_params(
     config: StrategyConfig, strategy_id: str, params_dir: str | None = None
 ) -> dict[str, Any]:
     """
-    加载策略参数
+    加载策略参数（yaml params 快照为底，CSV 参数覆盖）
 
     Args:
         config: 策略配置对象
@@ -58,29 +58,24 @@ def load_strategy_params(
     Returns:
         dict: 合并后的策略参数
     """
-    # 从YAML配置复制参数
-    params = {}
+    # yaml params 快照为底（解析账户配置时捕获的原始值）；快照缺失时保留当前params
+    base = dict(config.yaml_params) if config.yaml_params else dict(config.params)
+
     params_file = config.params_file
-    if not params_file:
-        return {}
+    if params_file:
+        # 处理变量替换（如 {date} 替换为当前日期YYYYMMDD）
+        today_str = datetime.now().strftime("%Y%m%d")
+        params_file = params_file.replace("{date}", today_str)
 
-    # 处理变量替换（如 {date} 替换为当前日期YYYYMMDD）
-    today_str = datetime.now().strftime("%Y%m%d")
-    params_file = params_file.replace("{date}", today_str)
+        # 构建完整路径
+        if params_dir is None:
+            app_config = get_config_loader()._load_app_config()
+            params_dir = app_config.paths.params
+        csv_path = os.path.join(params_dir, params_file)
 
-    # 构建完整路径
-    if params_dir is None:
-        app_config = get_config_loader()._load_app_config()
-        params_dir = app_config.paths.params
-    csv_path = os.path.join(params_dir, params_file)
+        # CSV参数覆盖
+        csv_params = load_csv_file(csv_path).get(strategy_id, {})
+        base.update({key: value for key, value in csv_params.items() if value})
 
-    # 加载CSV参数（使用TTLCache自动过期，默认5分钟）
-    csv_data = load_csv_file(csv_path)
-    csv_params = csv_data.get(strategy_id, {})
-    if not csv_params:
-        return {}
-
-    # CSV参数直接覆盖
-    params.update({key: value for key, value in csv_params.items() if value})
-    config.params = params
-    return params
+    config.params = base
+    return base

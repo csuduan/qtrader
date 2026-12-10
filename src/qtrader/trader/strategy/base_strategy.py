@@ -462,9 +462,15 @@ class BaseStrategy:
         logger.info(f"策略 [{self.strategy_id}] 参数已更新: {params}")
 
     def _resolve_param_symbol(self, symbol: str) -> str:
-        """解析参数中的主力连续代码（如IC999）为当前交易日实际合约"""
+        """解析参数中的主力连续代码（如IC999）为当前交易日实际合约，并回写参数"""
         day = self.trading_day.date() if self.trading_day else datetime.now().date()
-        return resolve_symbol(symbol, day)
+        resolved = resolve_symbol(symbol, day)
+        # 连续代码仅保留在配置文件（yaml_params快照/CSV），加载后参数统一为实际合约；
+        # 重载时从快照重读连续代码重新查表，实现换月跟随
+        if resolved != symbol and self.param:
+            self.param.symbol = resolved
+            self.config.params["symbol"] = resolved
+        return resolved
 
     def _sync_symbol_from_param(self) -> None:
         """参数更新后同步合约代码，合约切换时清理状态并重新订阅行情（换月场景）"""

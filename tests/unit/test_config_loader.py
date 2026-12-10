@@ -557,6 +557,34 @@ class TestConfigLoader:
         assert strategy.params["symbol"] == "IC999"
         assert strategy.params["volume"] == "2"
 
+    def test_load_account_config_snapshots_yaml_params(
+        self, temp_config_dir, sample_config_yaml, sample_account_yaml
+    ):
+        """账户配置加载时快照yaml原始params，预解析CSV不污染快照"""
+        params_dir = temp_config_dir / "params"
+        params_dir.mkdir()
+        (params_dir / "param_test.csv").write_text(
+            "strategy_id,symbol,volume\ntest_strategy,IC999,2\n", encoding="utf-8"
+        )
+        sample_config_yaml["paths"]["params"] = str(params_dir)
+        config_file = temp_config_dir / "config.yaml"
+        with open(config_file, "w", encoding="utf-8") as f:
+            yaml.dump(sample_config_yaml, f)
+
+        sample_account_yaml["strategies"]["test_strategy"]["params_file"] = "param_test.csv"
+        sample_account_yaml["strategies"]["test_strategy"]["params"] = {"symbol": "IM999"}
+        account_file = temp_config_dir / "account-test_account_001.yaml"
+        with open(account_file, "w", encoding="utf-8") as f:
+            yaml.dump(sample_account_yaml, f)
+
+        loader = ConfigLoader(config_dir=str(temp_config_dir))
+        account = loader._load_account_config("test_account_001")
+
+        strategy = account.strategies["test_strategy"]
+        # 快照保持yaml原值，params已被CSV覆盖
+        assert strategy.yaml_params == {"symbol": "IM999"}
+        assert strategy.params["symbol"] == "IC999"
+
     def test_load_account_config_params_file_missing(
         self, temp_config_dir, sample_config_yaml, sample_account_yaml
     ):

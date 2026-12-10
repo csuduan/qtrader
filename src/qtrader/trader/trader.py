@@ -199,7 +199,9 @@ class Trader:
 
         # 启动策略管理器
         self.strategy_manager = StrategyManager(
-            self.account_config.strategies or {}, self.trading_engine
+            self.account_config.strategies or {},
+            self.trading_engine,
+            account_id=self.account_id,
         )
         ctx.register(AppContext.KEY_STRATEGY_MANAGER, self.strategy_manager)
         await self.strategy_manager.start()

@@ -140,6 +140,8 @@ class StrategyConfig(BaseModel):
     params_file: str | None = None
     # 策略参数（symbol/volume等，动态扩展）
     params: dict[str, Any] = Field(default_factory=dict)
+    # yaml params 原始快照（解析账户配置时捕获，供参数重载回读；不随缓存/CSV变更）
+    yaml_params: dict[str, Any] = Field(default_factory=dict)
 
     class Config:
         extra = "allow"  # 允许额外字段
@@ -541,6 +543,10 @@ class ConfigLoader:
             config_data = yaml.safe_load(f)
 
         account = AccountConfig(**config_data)
+        # 快照yaml原始params，供后续参数重载回读（预解析与缓存恢复都会改写params）
+        if account.strategies:
+            for strategy in account.strategies.values():
+                strategy.yaml_params = dict(strategy.params)
         self._resolve_strategy_params(account)
         return account
 

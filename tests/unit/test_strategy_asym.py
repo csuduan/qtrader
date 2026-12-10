@@ -206,7 +206,7 @@ class TestAsymSignal:
     def test_init_resolves_main_contract_symbol(
         self, strategy: AsymStrategy, tmp_path, monkeypatch: pytest.MonkeyPatch
     ):
-        """参数symbol为主力连续代码（IC999）时，init按切换表解析为实际合约，原始参数不改写"""
+        """参数symbol为主力连续代码（IC999）时，init按切换表解析为实际合约并回写参数"""
         table = tmp_path / "main_contract.csv"
         table.write_text(
             "品种,交易日,主力合约\nIC,2026-11-20,IC2612\n",
@@ -223,7 +223,9 @@ class TestAsymSignal:
         strategy.config.params["symbol"] = "IC999"
         start_day(strategy, DAY1)
         assert strategy.symbol == "IC2612"
-        assert strategy.param.symbol == "IC999"  # 原始连续代码保留，次日init重新解析
+        # 参数改写为实际合约（连续代码仅保留在配置文件yaml_params快照，重载时重新查表）
+        assert strategy.param.symbol == "IC2612"
+        assert strategy.config.params["symbol"] == "IC2612"
 
     def test_long_and_short_signal(self, strategy: AsymStrategy):
         start_day(strategy, DAY1)

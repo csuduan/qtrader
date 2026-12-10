@@ -24,15 +24,13 @@ from qtrader.models.object import (
 )
 from qtrader.trader.order_cmd import OrderCmd
 from qtrader.trader.strategy_manager import StrategyManager
-from qtrader.utils.params_loader import load_csv_file, load_strategy_params
 from qtrader.utils.async_event_engine import EventTypes
 from qtrader.utils.config_loader import StrategyConfig
+from qtrader.utils.params_loader import load_csv_file, load_strategy_params
 
 
 def make_config(symbol: str = "SHFE.rb2505", **overrides) -> StrategyConfig:
-    config = StrategyConfig(
-        enabled=True, type="rsi_strategy", bar="M1", params={"symbol": symbol}
-    )
+    config = StrategyConfig(enabled=True, type="rsi_strategy", bar="M1", params={"symbol": symbol})
     for key, value in overrides.items():
         setattr(config, key, value)
     return config
@@ -407,6 +405,7 @@ class TestParamLoading:
             assert load_csv_file("/nonexistent/x.csv") == {}
 
     def test_load_strategy_params_merges_csv(self, tmp_path):
+        """无快照时以当前params为底，CSV覆盖同名键"""
         config = make_config()
         config.params_file = "params_20260903.csv"
         app_config = MagicMock()
@@ -424,15 +423,21 @@ class TestParamLoading:
 
         assert params["rsi_period"] == "14"
         assert config.params["rsi_period"] == "14"
+        assert params["symbol"] == "SHFE.rb2505"
 
     def test_load_strategy_params_no_file(self):
+        """无params_file且无快照：保留当前params"""
         config = make_config()
         config.params_file = None
-        assert load_strategy_params(config, "rsi_001") == {}
+        assert load_strategy_params(config, "rsi_001") == {"symbol": "SHFE.rb2505"}
+        assert config.params == {"symbol": "SHFE.rb2505"}
 
     def test_load_strategy_params_no_row(self, tmp_path):
+        """CSV无对应行：保留yaml params快照（清除缓存污染值）"""
         config = make_config()
         config.params_file = "params.csv"
+        config.yaml_params = {"symbol": "IM999", "volume": 1}
+        config.params = {"symbol": "IM2612"}  # 模拟缓存恢复污染
         app_config = MagicMock()
         app_config.paths.params = str(tmp_path)
         (tmp_path / "params.csv").write_text("strategy_id,rsi_period\nother,14\n", encoding="utf-8")
@@ -442,7 +447,32 @@ class TestParamLoading:
             patch("qtrader.utils.params_loader.get_config_loader") as mock_loader,
         ):
             mock_loader.return_value._load_app_config.return_value = app_config
-            assert load_strategy_params(config, "rsi_001") == {}
+            params = load_strategy_params(config, "rsi_001")
+
+        assert params == {"symbol": "IM999", "volume": 1}
+        assert config.params == params
+
+    def test_load_strategy_params_csv_overrides_yaml_params(self, tmp_path):
+        """有快照时CSV覆盖快照同名键，快照其余键保留"""
+        config = make_config()
+        config.params_file = "params.csv"
+        config.yaml_params = {"symbol": "IM999", "volume": 1}
+        config.params = {"symbol": "IM2612"}  # 模拟缓存恢复污染
+        app_config = MagicMock()
+        app_config.paths.params = str(tmp_path)
+        (tmp_path / "params.csv").write_text(
+            "strategy_id,symbol\nrsi_001,IC999\n", encoding="utf-8"
+        )
+
+        with (
+            patch("qtrader.utils.params_loader._csv_cache", {}),
+            patch("qtrader.utils.params_loader.get_config_loader") as mock_loader,
+        ):
+            mock_loader.return_value._load_app_config.return_value = app_config
+            params = load_strategy_params(config, "rsi_001")
+
+        # strategy_id列为CSV行自带字段，随行进入params（原有行为）
+        assert params == {"symbol": "IC999", "volume": 1, "strategy_id": "rsi_001"}
 
 
 # ==================== Test Ensure Symbol Subscription ====================
@@ -516,9 +546,7 @@ class TestReplay:
         s.enable = enable
         s.init = AsyncMock(return_value=True)
         s.clear_signals_for_replay = AsyncMock()
-        s.replay_trading_days = AsyncMock(
-            side_effect=lambda trading_date: [trading_date]
-        )
+        s.replay_trading_days = AsyncMock(side_effect=lambda trading_date: [trading_date])
         s.execute_signals = AsyncMock()
         s._replaying = False
         return s
@@ -649,9 +677,7 @@ class TestStartupRestore:
         manager.strategies_configs = {"rsi_001": make_config()}
         with (
             patch("qtrader.trader.strategy.get_strategy_class", return_value=fake_class),
-            patch(
-                "qtrader.trader.strategy_manager.load_strategy_params"
-            ) as reload_params,
+            patch("qtrader.trader.strategy_manager.load_strategy_params") as reload_params,
         ):
             asyncio.run(manager._load_strategies())
             return reload_params
@@ -699,10 +725,50 @@ class TestStartupRestore:
         s.init = AsyncMock(return_value=True)
         manager.strategies = {"rsi_001": s}
 
-        with patch(
-            "qtrader.trader.strategy_manager.load_strategy_params"
-        ) as reload_params:
+        with patch("qtrader.trader.strategy_manager.load_strategy_params") as reload_params:
             await manager.reset_strategies()
 
         reload_params.assert_called_once()
+        s.save_state.assert_called_once()
+
+    async def test_reset_refreshes_yaml_params(self, manager, engine):
+        """重置时重读账户yaml刷新参数快照与params_file（盘中手改yaml无需重启）"""
+        s = make_strategy("rsi_001")
+        s.init = AsyncMock(return_value=True)
+        config = make_config()
+        config.yaml_params = {"symbol": "IM999", "volume": 1}
+        manager.account_id = "DQ"
+        manager.strategies = {"rsi_001": s}
+        manager.strategies_configs = {"rsi_001": config}
+
+        fresh = make_config()
+        fresh.yaml_params = {"symbol": "IC999", "volume": 2}
+        fresh.params_file = "new.csv"
+        account = MagicMock()
+        account.strategies = {"rsi_001": fresh}
+
+        with patch("qtrader.trader.strategy_manager.get_config_loader") as mock_loader:
+            mock_loader.return_value._load_account_config.return_value = account
+            await manager.reset_strategies()
+
+        assert config.yaml_params == {"symbol": "IC999", "volume": 2}
+        assert config.params_file == "new.csv"
+
+    async def test_reset_refresh_failure_keeps_snapshot(self, manager, engine):
+        """重读配置失败时保留启动时快照，重置流程继续"""
+        s = make_strategy("rsi_001")
+        s.init = AsyncMock(return_value=True)
+        config = make_config()
+        config.yaml_params = {"symbol": "IM999"}
+        manager.account_id = "DQ"
+        manager.strategies = {"rsi_001": s}
+        manager.strategies_configs = {"rsi_001": config}
+
+        with patch(
+            "qtrader.trader.strategy_manager.get_config_loader",
+            side_effect=FileNotFoundError("配置不存在"),
+        ):
+            await manager.reset_strategies()
+
+        assert config.yaml_params == {"symbol": "IM999"}
         s.save_state.assert_called_once()
