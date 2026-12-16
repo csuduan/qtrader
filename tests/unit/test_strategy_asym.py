@@ -209,7 +209,7 @@ class TestAsymSignal:
         """参数symbol为主力连续代码（IC999）时，init按切换表解析为实际合约并回写参数"""
         table = tmp_path / "main_contract.csv"
         table.write_text(
-            "品种,交易日,主力合约\nIC,2026-11-20,IC2612\n",
+            "variety,trading_day,main_contract\nIC,2026-11-20,IC2612\n",
             encoding="utf-8",
         )
 

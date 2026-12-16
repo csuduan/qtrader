@@ -645,7 +645,9 @@ class TestSymbolResolution:
         from unittest.mock import AsyncMock
 
         table = tmp_path / "main_contract.csv"
-        table.write_text("品种,交易日,主力合约\nIM,2026-11-20,IM2612\n", encoding="utf-8")
+        table.write_text(
+            "variety,trading_day,main_contract\nIM,2026-11-20,IM2612\n", encoding="utf-8"
+        )
 
         class _FakeLoader:
             def main_contract_table_path(self):

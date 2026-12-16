@@ -7,7 +7,7 @@ import pytest
 
 from qtrader.utils.symbol_resolver import resolve_symbol
 
-TABLE_CSV = """品种,交易日,主力合约
+TABLE_CSV = """variety,trading_day,main_contract
 IC,2026-11-20,IC2612
 IC,2026-12-01,IC2703
 IM,20261120,IM2612
@@ -48,6 +48,12 @@ class TestResolveSymbol:
     def test_yyyymmdd_date_format(self, table: str):
         """交易日支持YYYYMMDD格式"""
         assert resolve_symbol("IM999", date(2026, 12, 3), table) == "IM2612"
+
+    def test_utf8_bom_tolerated(self, tmp_path: Path):
+        """带BOM的UTF-8文件可正常解析（首列表头不被BOM污染）"""
+        path = tmp_path / "bom.csv"
+        path.write_text(TABLE_CSV, encoding="utf-8-sig")
+        assert resolve_symbol("IC999", date(2026, 12, 3), str(path)) == "IC2703"
 
     def test_unknown_variety_returns_original(self, table: str):
         """切换表无该品种：返回原代码"""

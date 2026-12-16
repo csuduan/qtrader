@@ -2,8 +2,8 @@
 主力连续代码解析
 
 策略参数中的合约可用连续代码占位：{品种}999 表示主力合约（如 IC999），
-按主力切换表（CSV，列：品种、交易日、主力合约）解析为对应交易日的实际合约；
-具体合约代码原样返回。
+按主力切换表（CSV，ASCII编码，列：variety、trading_day、main_contract）解析为
+对应交易日的实际合约；具体合约代码原样返回。
 
 供 Trader 策略初始化与 Manager 行情订阅等轻量场景共用（不依赖交易引擎）。
 """
@@ -32,7 +32,8 @@ def _load_switch_table(table_path: str) -> list[dict[str, str]]:
         return _table_cache[table_path]
     rows: list[dict[str, str]] = []
     try:
-        with open(table_path, encoding="utf-8") as f:
+        # utf-8-sig 兼容带BOM的文件，避免首列表头被BOM污染而静默失配
+        with open(table_path, encoding="utf-8-sig") as f:
             rows.extend(
                 {(k or "").strip(): (v or "").strip() for k, v in row.items()}
                 for row in csv.DictReader(f)
@@ -85,15 +86,15 @@ def resolve_symbol(symbol: str, trading_day: date, table_path: str | None = None
     rows = _load_switch_table(table_path)
     best: tuple[date, dict[str, str]] | None = None
     for row in rows:
-        if row.get("品种", "").upper() != variety:
+        if row.get("variety", "").upper() != variety:
             continue
-        day = _parse_day(row.get("交易日", ""))
+        day = _parse_day(row.get("trading_day", ""))
         if day is None or day > trading_day:
             continue
         if best is None or day > best[0]:
             best = (day, row)
 
-    resolved = best[1].get("主力合约", "") if best else ""
+    resolved = best[1].get("main_contract", "") if best else ""
     if not resolved:
         logger.error(
             f"连续代码 {symbol} 解析失败: 切换表中无品种 {variety} 在 {trading_day} 前的主力合约记录"

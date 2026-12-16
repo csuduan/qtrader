@@ -490,7 +490,9 @@ class TestConfigLoader:
     def test_load_config_resolves_subs_magic_symbols(self, temp_config_dir, sample_config_yaml):
         """全局subs中的主力连续代码（IC999）在配置加载时解析为实际合约"""
         table = temp_config_dir / "main_contract.csv"
-        table.write_text("品种,交易日,主力合约\nIC,2026-01-05,IC2612\n", encoding="utf-8")
+        table.write_text(
+            "variety,trading_day,main_contract\nIC,2026-01-05,IC2612\n", encoding="utf-8"
+        )
         sample_config_yaml["paths"]["main_contract_table"] = "main_contract.csv"
         sample_config_yaml["subs"] = {
             "subscribe_symbols": ["IC999", "IM2612"],
@@ -513,7 +515,7 @@ class TestConfigLoader:
         params_dir = temp_config_dir / "params"
         params_dir.mkdir()
         (params_dir / "main_contract.csv").write_text(
-            "品种,交易日,主力合约\nIM,2026-01-05,IM2612\n", encoding="utf-8"
+            "variety,trading_day,main_contract\nIM,2026-01-05,IM2612\n", encoding="utf-8"
         )
         sample_config_yaml["paths"]["params"] = str(params_dir)
         sample_config_yaml["subs"] = {

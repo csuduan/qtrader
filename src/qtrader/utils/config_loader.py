@@ -81,7 +81,7 @@ class PathsConfig(BaseModel):
     strategy: str = "./data/strategy"
     # 账户配置文件（account-{ID}.yaml）目录，默认与config.yaml同目录
     accounts: str | None = None
-    # 主力切换表CSV路径（品种、交易日、主力合约），相对路径基于config.yaml目录；
+    # 主力切换表CSV路径（ASCII编码，列：variety、trading_day、main_contract），相对路径基于config.yaml目录；
     # 未配置时默认取 params 目录下的 main_contract.csv
     main_contract_table: str | None = None
 
