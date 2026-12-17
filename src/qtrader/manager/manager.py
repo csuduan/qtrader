@@ -1045,20 +1045,13 @@ class TradingManager:
     @logger.catch(message="启动数据服务失败")
     def _start_data_feed(self) -> None:
         """启动 Manager 数据服务（未配置 tq_data 时跳过）"""
-        from qtrader.manager.data_feed import ManagerDataFeed, collect_bar_subscriptions
+        from qtrader.manager.data_feed import ManagerDataFeed
 
         tq_config = self._get_data_service_config("tq_data")
         if not tq_config:
             logger.warning("未找到天勤数据配置(data_service.tq_data)，数据服务未启动")
             return
-        app_config = self.app_config or get_config_loader().load_config()
-        self.data_feed = ManagerDataFeed(
-            tq_config["username"],
-            tq_config["password"],
-            subscriptions_getter=lambda: collect_bar_subscriptions(
-                app_config, self.account_configs
-            ),
-        )
+        self.data_feed = ManagerDataFeed(tq_config["username"], tq_config["password"])
         self.data_feed.start()
 
     @logger.catch(message="初始化公共数据服务失败")

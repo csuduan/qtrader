@@ -7,7 +7,7 @@ K线数据DAO
 from datetime import date, datetime, time
 from typing import Any, cast
 
-from sqlalchemy import delete, func, select
+from sqlalchemy import delete, func, select, tuple_
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.engine import CursorResult
 
@@ -166,6 +166,33 @@ class BarDao:
         if min_day is None:
             return None
         return datetime.combine(min_day, time.min)
+
+    async def query_covered_keys(
+        self, keys: set[tuple[str, str]], days: list[date]
+    ) -> set[tuple[str, str]]:
+        """
+        查询在指定每个交易日都至少有1根bar的订阅key
+
+        Args:
+            keys: (symbol, interval) 候选集合
+            days: 要求覆盖的交易日列表（已完成交易日）
+
+        Returns:
+            全部交易日均有bar的key集合
+        """
+        if not keys or not days:
+            return set()
+        async with get_async_session(self._db_name) as session:
+            rows = await session.execute(
+                select(BarHistoryPo.symbol, BarHistoryPo.interval)
+                .where(
+                    tuple_(BarHistoryPo.symbol, BarHistoryPo.interval).in_(keys),
+                    BarHistoryPo.trading_day.in_(days),
+                )
+                .group_by(BarHistoryPo.symbol, BarHistoryPo.interval)
+                .having(func.count(func.distinct(BarHistoryPo.trading_day)) == len(days))
+            )
+            return {(row.symbol, row.interval) for row in rows.all()}
 
     async def upsert_today_bars(
         self, account_id: str, bars: list[BarData], trading_day: date

@@ -22,6 +22,9 @@ logger = get_logger(__name__)
 # 连续代码：品种字母 + 999(主力)
 _MAGIC_SYMBOL = re.compile(r"^([A-Za-z]+)999$")
 
+# 品种前导字母（兼容具体合约与连续代码）
+_VARIETY_PREFIX = re.compile(r"^([A-Za-z]+)")
+
 # 切换表缓存：TTLCache，60秒过期（表更新后一分钟内生效），最多缓存10个文件
 _table_cache: TTLCache[str, list[dict[str, str]]] = TTLCache(maxsize=10, ttl=60)
 
@@ -103,3 +106,42 @@ def resolve_symbol(symbol: str, trading_day: date, table_path: str | None = None
     if resolved != symbol:
         logger.info(f"连续代码解析: {symbol} -> {resolved}（表交易日{best[0] if best else '-'}）")
     return resolved
+
+
+def upcoming_contracts(symbol: str, trading_day: date, table_path: str | None = None) -> list[str]:
+    """
+    查询品种在基准日之后的待切换主力合约（按切换日升序）
+
+    用于历史K线缺口预同步：主力切换日前提前补齐新合约的历史K线。
+
+    Args:
+        symbol: 合约代码（如IC2612）或连续代码（IC999主力），取品种前导字母
+        trading_day: 基准交易日（返回该日之后的切换行）
+        table_path: 主力切换表CSV路径，None时从全局配置 paths.main_contract_table 读取
+
+    Returns:
+        升序去重的合约代码列表；无品种前导字母，或未配置/查表失败时返回空
+    """
+    m = _VARIETY_PREFIX.match(symbol)
+    if not m:
+        return []
+    variety = m.group(1).upper()
+
+    if table_path is None:
+        path = get_config_loader().main_contract_table_path()
+        if path is None:
+            return []
+        table_path = str(path)
+
+    contracts: list[str] = []
+    seen: set[str] = set()
+    for row in _load_switch_table(table_path):
+        if row.get("variety", "").upper() != variety:
+            continue
+        day = _parse_day(row.get("trading_day", ""))
+        contract = row.get("main_contract", "")
+        if day is None or day <= trading_day or not contract or contract in seen:
+            continue
+        seen.add(contract)
+        contracts.append(contract)
+    return contracts

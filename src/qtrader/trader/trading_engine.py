@@ -538,6 +538,26 @@ class TradingEngine:
             self.gateway.subscribe_bars(symbol, interval)
         return True
 
+    def get_bar_subscriptions(self) -> list[str]:
+        """获取当前K线订阅列表（通过Gateway，格式 "合约-周期"）"""
+        if self.gateway:
+            return self.gateway.get_bar_subscriptions()
+        return []
+
+    def prune_bar_subscriptions(self, keep: set[str]) -> list[str]:
+        """
+        退订不再被引用的K线订阅（通过Gateway）
+
+        Args:
+            keep: 保留的K线订阅集合，格式 "合约-周期"
+
+        Returns:
+            list[str]: 已退订的K线订阅列表
+        """
+        if self.gateway:
+            return self.gateway.prune_bar_subscriptions(keep)
+        return []
+
     def _emit_event(self, event_type: str, data: Any) -> None:
         """
         推送事件到事件引擎

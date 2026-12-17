@@ -120,6 +120,21 @@ class TestGatewayHandlers:
     async def test_unsubscribe_always_ok(self, handler):
         assert await handler._req_unsubscribe({"symbol": "SHFE.rb2505"}) is True
 
+    @pytest.mark.asyncio
+    async def test_get_bar_subscriptions(self, engine, handler):
+        engine.gateway.get_bar_subscriptions.return_value = ["IC2703-M1"]
+        assert await handler._req_get_bar_subscriptions({}) == ["IC2703-M1"]
+
+    @pytest.mark.asyncio
+    async def test_get_bar_subscriptions_no_engine(self, mock_trader, handler):
+        mock_trader.trading_engine = None
+        assert await handler._req_get_bar_subscriptions({}) == []
+
+    @pytest.mark.asyncio
+    async def test_get_bar_subscriptions_no_gateway(self, engine, handler):
+        engine.gateway = None
+        assert await handler._req_get_bar_subscriptions({}) == []
+
 
 @pytest.mark.unit
 class TestOrderHandlers:

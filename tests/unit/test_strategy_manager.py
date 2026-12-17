@@ -497,15 +497,24 @@ class TestEnsureSymbolSubscription:
         engine.subscribe_bars.assert_called_once_with("SHFE.rb2510", "M1")
         assert strategy.bar_subscriptions == ["SHFE.rb2510-M1"]
 
-    def test_skip_when_already_subscribed(self, manager, engine):
-        """已订阅相同合约时不重复订阅"""
+    def test_resubscribe_even_when_already_subscribed(self, manager, engine):
+        """无条件重订（幂等由网关统一入口保证，避免重连后订阅丢失）"""
         strategy = self._make_strategy(subs=["SHFE.rb2510-M1"])
 
         manager.ensure_symbol_subscription(strategy)
 
-        engine.subscribe_symbol.assert_not_called()
-        engine.subscribe_bars.assert_not_called()
+        engine.subscribe_symbol.assert_called_once_with("SHFE.rb2510")
+        engine.subscribe_bars.assert_called_once_with("SHFE.rb2510", "M1")
         assert strategy.bar_subscriptions == ["SHFE.rb2510-M1"]
+
+    def test_prunes_unreferenced_bar_subscriptions(self, manager, engine):
+        """退订不再被任何策略引用的旧合约K线"""
+        strategy = self._make_strategy(subs=["SHFE.rb2505-M1"])
+        manager.strategies["s1"] = strategy
+
+        manager.ensure_symbol_subscription(strategy)
+
+        engine.prune_bar_subscriptions.assert_called_once_with({"SHFE.rb2510-M1"})
 
     def test_resubscribe_on_symbol_change(self, manager, engine):
         """换月场景：合约从 rb2505 切换到 rb2510 时重新订阅"""

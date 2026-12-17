@@ -401,9 +401,32 @@ class TestOnStatus:
 
         gateway.on_status()
 
-        # 已订阅合约按序重订 + 配置中的订阅列表，共两批
+        # 已订阅合约合并为一批整体重放（幂等）
         assert md.subscribe.call_args_list[0].args[0] == ["hc2505", "rb2505"]
-        assert md.subscribe.call_count == 2
+        assert md.subscribe.call_count == 1
+
+    def test_on_status_folds_positions_into_subs(self, gateway):
+        md, _ = attach_apis(gateway)
+        pos = PositionData(symbol="au2506", exchange=Exchange.SHFE)
+        gateway._positions["au2506"] = pos
+
+        gateway.on_status()
+
+        assert "au2506" in gateway._sub_symbols
+        assert md.subscribe.call_args_list[0].args[0] == ["au2506"]
+
+    def test_on_status_replays_config_bars(self, gateway):
+        """config K线订阅经统一入口落账（含行情订阅）"""
+        md, _ = attach_apis(gateway)
+        gateway.subs_config.subscribe_bars = ["IC2703-M1"]
+
+        gateway.on_status()
+
+        assert ("IC2703", "M1") in gateway._bar_subs
+        assert "IC2703" in gateway._sub_symbols
+        # 落账时增量下发 + 末尾整体重放，各批均含 IC2703（md_api 内部幂等去重）
+        called_symbols = [c.args[0] for c in md.subscribe.call_args_list]
+        assert called_symbols and all("IC2703" in batch for batch in called_symbols)
 
     def test_not_connected_skips_subscribe(self, gateway):
         md, _ = attach_apis(gateway, connected=False)
@@ -436,3 +459,95 @@ class TestSubscribe:
 
     def test_get_kline_without_generator(self, gateway):
         assert gateway.get_kline("rb2505", "M1") is None
+
+    def test_subscribe_bars_implies_quote_subscription(self, gateway):
+        """K线订阅蕴含行情订阅（CTP K线由tick合成）"""
+        md, _ = attach_apis(gateway)
+        gateway.subscribe_bars("rb2505", "M1")
+        assert ("rb2505", "M1") in gateway._bar_subs
+        assert "rb2505" in gateway._sub_symbols
+        md.subscribe.assert_called_once_with(["rb2505"])
+
+    def test_subscribe_existing_symbol_no_dup_call(self, gateway):
+        md, _ = attach_apis(gateway)
+        assert gateway.subscribe("rb2505") is True
+        assert gateway.subscribe("rb2505") is True
+        md.subscribe.assert_called_once_with(["rb2505"])
+
+    def test_subscribe_mixed_new_and_existing(self, gateway):
+        md, _ = attach_apis(gateway)
+        gateway.subscribe("rb2505")
+        md.subscribe.reset_mock()
+        assert gateway.subscribe(["rb2505", "hc2505"]) is True
+        md.subscribe.assert_called_once_with(["hc2505"])
+
+    def test_init_records_config_symbols(self):
+        """config行情订阅初始化即落账（连接后整体重放）"""
+        config = make_config()
+        config.subs.subscribe_symbols = ["IC2703"]
+        with patch.object(CtpGateway, "load_contracts", return_value=None):
+            gw = CtpGateway(config)
+        assert gw._sub_symbols == {"IC2703"}
+        assert gw.md_api is None  # 未连接不下发
+
+
+@pytest.mark.unit
+class TestBarSubscriptionMgmt:
+    """K线订阅清单与退订"""
+
+    def test_get_bar_subscriptions(self, gateway):
+        gateway.subscribe_bars("rb2505", "M1")
+        gateway.subscribe_bars("rb2505", "M5")
+        gateway.subscribe_bars("hc2505", "M1")
+        assert sorted(gateway.get_bar_subscriptions()) == [
+            "hc2505-M1",
+            "rb2505-M1",
+            "rb2505-M5",
+        ]
+
+    def test_prune_keeps_referenced(self, gateway):
+        gateway.subscribe_bars("rb2505", "M1")
+        assert gateway.prune_bar_subscriptions({"rb2505-M1"}) == []
+        assert ("rb2505", "M1") in gateway._bar_subs
+
+    def test_prune_removes_unreferenced(self, gateway):
+        gateway.subscribe_bars("rb2505", "M1")
+        gateway.subscribe_bars("hc2505", "M1")
+        removed = gateway.prune_bar_subscriptions({"rb2505-M1"})
+        assert removed == ["hc2505-M1"]
+        assert ("hc2505", "M1") not in gateway._bar_subs
+        assert gateway._bar_generator.get("hc2505") is None
+        assert gateway._bar_generator.get("rb2505") is not None
+
+    def test_prune_keeps_partial_periods(self, gateway):
+        """仅退订被移除的周期，保留同合约其他周期"""
+        gateway.subscribe_bars("rb2505", "M1")
+        gateway.subscribe_bars("rb2505", "M5")
+        removed = gateway.prune_bar_subscriptions({"rb2505-M1"})
+        assert removed == ["rb2505-M5"]
+        assert gateway._bar_generator.get("rb2505") is not None
+
+    def test_prune_protects_config_bars(self, gateway):
+        """config subscribe_bars 不被退订"""
+        gateway.subs_config.subscribe_bars = ["IC2703-M1"]
+        gateway.subscribe_bars("IC2703", "M1")
+        assert gateway.prune_bar_subscriptions(set()) == []
+        assert ("IC2703", "M1") in gateway._bar_subs
+
+    def test_on_trade_subscribes_new_symbol(self, gateway):
+        """新持仓合约成交后增量订阅行情"""
+        md, _ = attach_apis(gateway)
+        trade = TradeData(
+            trade_id="t1",
+            order_id="o1",
+            symbol="au2506",
+            exchange=Exchange.SHFE,
+            direction=Direction.BUY,
+            offset=Offset.OPEN,
+            price=Decimal("500"),
+            volume=1,
+            account_id="CTP01",
+        )
+        gateway.on_trade(trade)
+        assert "au2506" in gateway._sub_symbols
+        md.subscribe.assert_called_once_with(["au2506"])

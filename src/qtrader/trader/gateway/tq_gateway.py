@@ -419,6 +419,10 @@ class TqGateway(BaseGateway):
             )
         )
 
+    def get_bar_subscriptions(self) -> list[str]:
+        """获取当前K线订阅列表，格式 "合约-周期"（如 DCE.m2505-M1）"""
+        return [f"{symbol}-{interval}" for symbol, interval in self.kline_subs]
+
     def _do_subscribe_bars(self, std_symbol: str, interval: str) -> bool:
         """在 tq 线程内订阅K线（get_kline_serial 会阻塞等待数据就绪）"""
         seconds = self._interval_to_seconds(interval)

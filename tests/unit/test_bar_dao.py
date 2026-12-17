@@ -1,9 +1,9 @@
 """
-BarDao / collect_bar_subscriptions / ManagerDataFeed 单元测试
+BarDao / ManagerDataFeed 单元测试
 
 测试内容：
 - bar表查询与清理（sqlite内存库，upsert为PostgreSQL方言仅验证入参构造）
-- 订阅汇总逻辑
+- 订阅覆盖检查（query_covered_keys）
 - ManagerDataFeed 的周期解析与合约代码转换
 """
 
@@ -294,54 +294,56 @@ class TestToNaive:
         assert naive == datetime.fromtimestamp(utc_dt.timestamp())
 
 
-class TestCollectBarSubscriptions:
-    """订阅汇总逻辑测试"""
+class TestQueryCoveredKeys:
+    """订阅覆盖检查测试（sqlite内存库）"""
 
-    def _make_account(self, account_id: str, enabled: bool, strategies: dict):
-        account = MagicMock()
-        account.account_id = account_id
-        account.enabled = enabled
-        account.strategies = strategies
-        return account
+    async def _add_hist_bars(self, symbol: str, interval: str, trading_days: list[date]):
+        from qtrader.models.po import BarHistoryPo
 
-    def _make_strategy(self, enabled: bool, symbol: str, bar: str = "M1"):
-        strategy = MagicMock()
-        strategy.enabled = enabled
-        strategy.params = {"symbol": symbol}
-        strategy.bar = bar
-        return strategy
+        async with get_async_session() as session:
+            for day in trading_days:
+                session.add(
+                    BarHistoryPo(
+                        symbol=symbol,
+                        interval=interval,
+                        bar_time=datetime(day.year, day.month, day.day, 9, 31),
+                        trading_day=day,
+                        open_price=100,
+                        high_price=101,
+                        low_price=99,
+                        close_price=100,
+                    )
+                )
 
-    def test_collect_dedupes_across_accounts(self):
-        from qtrader.manager.data_feed import collect_bar_subscriptions
+    async def test_fully_covered_keys(self, dao):
+        """每个交易日均有bar的key被覆盖"""
+        days = [date(2026, 12, 14), date(2026, 12, 15), date(2026, 12, 16)]
+        await self._add_hist_bars("IC2703", "M1", days)
+        await self._add_hist_bars("rb2510", "M5", days)
 
-        app_config = MagicMock()
-        app_config.subs = None
-        accounts = [
-            self._make_account("A", True, {"s1": self._make_strategy(True, "IM2609")}),
-            self._make_account("B", True, {"s2": self._make_strategy(True, "IM2609")}),
-            self._make_account("C", True, {"s3": self._make_strategy(True, "IC2609")}),
-        ]
-        subs = collect_bar_subscriptions(app_config, accounts)
-        assert sorted(subs) == [("IC2609", "M1"), ("IM2609", "M1")]
+        covered = await dao.query_covered_keys({("IC2703", "M1"), ("rb2510", "M5")}, days)
+        assert covered == {("IC2703", "M1"), ("rb2510", "M5")}
 
-    def test_collect_skips_disabled(self):
-        from qtrader.manager.data_feed import collect_bar_subscriptions
+    async def test_gapped_key_not_covered(self, dao):
+        """缺少任一交易日bar的key不被覆盖"""
+        days = [date(2026, 12, 14), date(2026, 12, 15), date(2026, 12, 16)]
+        await self._add_hist_bars("IC2703", "M1", days[:2])  # 缺最后一天
 
-        app_config = MagicMock()
-        app_config.subs = None
-        accounts = [
-            self._make_account("A", False, {"s1": self._make_strategy(True, "IM2609")}),
-            self._make_account("B", True, {"s2": self._make_strategy(False, "IC2609")}),
-        ]
-        assert collect_bar_subscriptions(app_config, accounts) == []
+        covered = await dao.query_covered_keys({("IC2703", "M1")}, days)
+        assert covered == set()
 
-    def test_collect_includes_global_subs(self):
-        from qtrader.manager.data_feed import collect_bar_subscriptions
+    async def test_unrelated_symbol_not_covered(self, dao):
+        """候选key无任何数据时不被覆盖"""
+        days = [date(2026, 12, 14), date(2026, 12, 15)]
+        await self._add_hist_bars("IC2703", "M1", days)
 
-        app_config = MagicMock()
-        app_config.subs.subscribe_bars = ["rb2510-M5"]
-        subs = collect_bar_subscriptions(app_config, [])
-        assert subs == [("rb2510", "M5")]
+        covered = await dao.query_covered_keys({("IC2703", "M1"), ("IM2703", "M1")}, days)
+        assert covered == {("IC2703", "M1")}
+
+    async def test_empty_inputs(self, dao):
+        """空候选或空交易日直接返回空集合"""
+        assert await dao.query_covered_keys(set(), [date(2026, 12, 14)]) == set()
+        assert await dao.query_covered_keys({("IC2703", "M1")}, []) == set()
 
 
 class TestManagerDataFeed:
@@ -350,7 +352,7 @@ class TestManagerDataFeed:
     def _make_feed(self):
         from qtrader.manager.data_feed import ManagerDataFeed
 
-        return ManagerDataFeed("user", "pass", lambda: [])
+        return ManagerDataFeed("user", "pass")
 
     def test_request_resync_not_connected(self):
         feed = self._make_feed()

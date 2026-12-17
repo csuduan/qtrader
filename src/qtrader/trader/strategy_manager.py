@@ -137,8 +137,9 @@ class StrategyManager:
         """
         确保策略当前合约的行情已订阅
 
-        换月后策略合约切换时，重新订阅新合约的 tick 和 K 线，
-        并更新策略的 bar 订阅记录（供回播使用）。
+        无条件重订当前合约的 tick 和 K 线（网关统一入口幂等：未连接时落账、
+        连接后整体重放），并更新策略的 bar 订阅记录（供回播使用）；
+        随后退订不再被任何策略引用的旧合约K线（行情订阅不退订）。
 
         Args:
             strategy: 策略实例
@@ -148,16 +149,24 @@ class StrategyManager:
             return
         interval = strategy.config.bar
         subscription = f"{symbol}-{interval}"
-        if subscription in strategy.bar_subscriptions:
-            return
         old_subscriptions = list(strategy.bar_subscriptions)
         self.subscribe_symbol(symbol, interval)
         strategy.bar_subscriptions.clear()
         strategy.bar_subscriptions.append(subscription)
-        if old_subscriptions:
+        if subscription not in old_subscriptions and old_subscriptions:
             logger.info(
                 f"策略 [{strategy.strategy_id}] 合约切换: {old_subscriptions} -> {subscription}，已重新订阅行情"
             )
+        self._prune_bar_subscriptions()
+
+    def _prune_bar_subscriptions(self) -> None:
+        """退订不再被任何策略引用的K线订阅（行情订阅不退订：旧合约平仓仍需对手价）"""
+        if not self.trading_engine:
+            return
+        keep: set[str] = set()
+        for s in self.strategies.values():
+            keep.update(s.bar_subscriptions)
+        self.trading_engine.prune_bar_subscriptions(keep)
 
     def _get_account_id(self) -> str | None:
         """获取当前账户ID"""

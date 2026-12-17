@@ -88,6 +88,8 @@ class CtpGateway(BaseGateway):
 
         # 订阅配置（来自全局config.yaml）
         self.subs_config = acct_config.subs
+        # 全局配置中的行情订阅直接落账（K线订阅在on_status注册时落账）
+        self._sub_symbols.update(self.subs_config.subscribe_symbols)
 
         logger.info(f"CTP Gateway 初始化，账户: {self.account_id}")
 
@@ -311,14 +313,17 @@ class CtpGateway(BaseGateway):
         return df
 
     def subscribe(self, symbol: str | list[str]) -> bool:
-        """订阅行情"""
+        """订阅行情（先落账再下发：未连接时记账，连接后由on_status整体重放）"""
         if isinstance(symbol, str):
             symbol = [symbol]
+        new_symbols = [s for s in symbol if s not in self._sub_symbols]
+        if not new_symbols:
+            return self.md_connected
+        self._sub_symbols.update(new_symbols)
         if self.md_api is None or not self.md_connected:
-            logger.warning("CTP 行情接口未连接，延迟订阅")
-            self._sub_symbols.update(symbol)
+            logger.warning(f"CTP 行情接口未连接，延迟订阅: {new_symbols}")
             return False
-        self.md_api.subscribe(symbol)
+        self.md_api.subscribe(new_symbols)
         return True
 
     def subscribe_bars(self, symbol: str, interval: str) -> bool:
@@ -348,6 +353,9 @@ class CtpGateway(BaseGateway):
         # 添加到订阅列表
         self._bar_subs.append(key)
 
+        # CTP无原生K线，K线由tick合成：K线订阅蕴含该合约的行情订阅（行情永不退订）
+        self.subscribe(std_symbol)
+
         # 获取或创建 BarGenerator 并订阅周期
         bar_gen = self._bar_generator.get_or_create(std_symbol)
 
@@ -360,6 +368,36 @@ class CtpGateway(BaseGateway):
 
         logger.info(f"订阅K线数据: {std_symbol} {interval}")
         return True
+
+    def get_bar_subscriptions(self) -> list[str]:
+        """获取当前K线订阅列表，格式 "合约-周期"（如 IC2703-M1）"""
+        return [f"{symbol}-{interval}" for symbol, interval in self._bar_subs]
+
+    def prune_bar_subscriptions(self, keep: set[str]) -> list[str]:
+        """
+        退订不再被引用的K线订阅（行情订阅不退订：旧合约平仓仍需对手价）
+
+        Args:
+            keep: 保留的K线订阅集合，格式 "合约-周期"
+
+        Returns:
+            list[str]: 已退订的K线订阅列表，格式 "合约-周期"
+        """
+        keep = keep | set(self.subs_config.subscribe_bars)
+        removed: list[str] = []
+        for symbol, interval in list(self._bar_subs):
+            if f"{symbol}-{interval}" in keep:
+                continue
+            self._bar_subs.remove((symbol, interval))
+            generator = self._bar_generator.get(symbol)
+            if generator:
+                generator.unsubscribe(interval)
+                # 该合约所有周期都已退订时移除整个生成器
+                if not any(s == symbol for s, _ in self._bar_subs):
+                    self._bar_generator.remove(symbol)
+            removed.append(f"{symbol}-{interval}")
+            logger.info(f"退订K线数据: {symbol} {interval}")
+        return removed
 
     def get_contract(self, symbol: str) -> ContractData | None:
         """获取合约信息"""
@@ -424,6 +462,8 @@ class CtpGateway(BaseGateway):
             multiple = contract.multiple if contract and contract.multiple else 1
             position = PositionData.default(symbol, trade.exchange, multiple)
             self._positions[symbol] = position
+            # 新持仓合约增量订阅行情（幂等）
+            self.subscribe(symbol)
         position.update_position(trade)
         # 推送更新后的持仓（标记为交易来源）
         position_data = position.model_dump()
@@ -481,17 +521,16 @@ class CtpGateway(BaseGateway):
                 self.emit_event(EventTypes.ACCOUNT_READY, None)
 
         if self.connected:
-            # 订阅行情
-            self.md_api.subscribe(sorted(self._sub_symbols))
-            self.md_api.subscribe(self.subs_config.subscribe_symbols)
-
-            # 订阅持仓
-            if len(self._positions) > 0:
-                self.subscribe([pos.symbol for pos in self._positions.values()])
-            # 订阅k线（从全局配置加载）
+            # 订阅k线（从全局配置加载，先落账：subscribe_bars内部会同时落账行情订阅）
             for sub_bar in self.subs_config.subscribe_bars:
                 symbol, interval = sub_bar.split("-")
                 self.subscribe_bars(symbol, interval)
+
+            # 持仓合约并入行情订阅列表（行情永不退订）
+            self._sub_symbols.update(pos.symbol for pos in self._positions.values())
+
+            # 整体重放订阅（幂等，md_api内部按已订阅去重）
+            self.md_api.subscribe(sorted(self._sub_symbols))
 
     def _push_bar(self, bar_data: BarData) -> None:
         """

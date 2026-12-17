@@ -51,6 +51,14 @@ class ConnectionReqHandler(BaseReqHandler):
         logger.info(f"Trader [{self.account_id}] 取消订阅成功")
         return True
 
+    @request("get_bar_subscriptions")
+    async def _req_get_bar_subscriptions(self, data: dict[str, Any]) -> list[str]:
+        """处理获取K线订阅列表请求（供 Manager 同步历史K线）"""
+        engine = self.trader.trading_engine
+        if engine is None or engine.gateway is None:
+            return []
+        return engine.gateway.get_bar_subscriptions()
+
     @request("order_req")
     async def _req_order(self, data: dict[str, Any]) -> str | None:
         """

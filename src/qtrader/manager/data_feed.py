@@ -1,6 +1,6 @@
 """
 Manager 数据服务
-通过 data-only TqApi 订阅K线：当日bar实时落库、历史K线全量落库、故障后手动同步
+通过 data-only TqApi 订阅K线：当日bar实时落库、历史K线全量落库、按请求下载缺口、故障后手动同步
 
 设计约束：bar 只落库，不进入实时交易路径（Trader 的策略行情始终来自自己的网关）
 运行说明：feed 线程持有独立的事件循环与独立异步数据库实例（"feed"），
@@ -8,10 +8,10 @@ asyncpg 连接池绑定事件循环，不能与主循环共享实例。
 """
 
 import asyncio
+import queue
 import threading
 import time
 from bisect import bisect_right
-from collections.abc import Callable
 from datetime import date, datetime, timedelta
 from typing import Any
 
@@ -27,11 +27,10 @@ from qtrader.utils.async_database import (
     get_async_session,
     init_async_database,
 )
-from qtrader.utils.config_loader import AccountConfig, AppConfig, get_config_loader
+from qtrader.utils.bar_generator import parse_interval
+from qtrader.utils.config_loader import get_config_loader
 from qtrader.utils.db_url import build_async_db_url
 from qtrader.utils.logger import get_logger
-from qtrader.utils.params_loader import load_strategy_params
-from qtrader.utils.symbol_resolver import resolve_symbol
 
 logger = get_logger(__name__)
 
@@ -41,8 +40,15 @@ FEED_ACCOUNT_ID = "MANAGER"
 # feed 线程专用异步数据库实例名
 FEED_DB_NAME = "feed"
 
-# 自动全量同步间隔（秒），同时用于发现新增订阅（如换月后的新合约）
+# 自动全量同步间隔（秒）
 AUTO_SYNC_INTERVAL = 300.0
+
+# 历史K线加载超时（秒），超时放弃等待，由 Manager 任务重试
+LOAD_TIMEOUT = 60.0
+
+# M1历史K线下载根数（覆盖近3个交易日缺口检查所需），长周期按周期分钟数折减，下限240根
+BASE_DATA_LENGTH = 2000
+MIN_DATA_LENGTH = 240
 
 
 def calc_bar_trading_day(bar_time: datetime, trading_dates: list[date]) -> date:
@@ -92,75 +98,56 @@ def load_trading_dates(api: TqApi | None, days_back: int = 60) -> list[date]:
         return []
 
 
-def collect_bar_subscriptions(
-    app_config: AppConfig | None, account_configs: list[AccountConfig] | None
-) -> list[tuple[str, str]]:
-    """
-    汇总所有启用账户的启用策略K线订阅（去重），加上全局subs配置
-
-    Args:
-        app_config: 全局配置
-        account_configs: 账户配置列表
-
-    Returns:
-        [(symbol, interval)] 列表
-    """
-    subs: dict[tuple[str, str], None] = {}
-    for account_config in account_configs or []:
-        if not account_config or not account_config.enabled:
-            continue
-        for strategy_id, strategy in (account_config.strategies or {}).items():
-            if not strategy.enabled:
-                continue
-            # symbol统一放params或params_file，文件型需按strategy_id解析CSV
-            params = strategy.params or load_strategy_params(strategy, strategy_id)
-            symbol = params.get("symbol")
-            if symbol:
-                # 主力连续代码（如IC999）按切换表解析为实际合约
-                symbol = resolve_symbol(str(symbol), date.today())
-                subs[(symbol, strategy.bar)] = None
-
-    if app_config and app_config.subs and app_config.subs.subscribe_bars:
-        for item in app_config.subs.subscribe_bars:
-            if "-" in item:
-                symbol, interval = item.split("-", 1)
-                if symbol:
-                    subs[(symbol, interval)] = None
-    return list(subs.keys())
-
-
 class ManagerDataFeed:
     """Manager 数据服务（data-only TqApi，不连接交易账户）"""
 
-    def __init__(
-        self,
-        username: str,
-        password: str,
-        subscriptions_getter: Callable[[], list[tuple[str, str]]],
-    ):
+    def __init__(self, username: str, password: str):
         """
         初始化
 
         Args:
             username: 天勤账户用户名（config.yaml data_service.tq_data）
             password: 天勤账户密码
-            subscriptions_getter: 返回 [(symbol, interval)] 的回调（动态读取，支持换月）
         """
         self.username = username
         self.password = password
-        self._subscriptions_getter = subscriptions_getter
         self.api: TqApi | None = None
         self._klines: dict[tuple[str, str], pd.DataFrame] = {}  # (symbol, interval) -> kline serial
+        self._loading: dict[tuple[str, str], float] = {}  # 加载中的key -> 开始时间戳
+        self._request_queue: queue.Queue[tuple[str, str]] = queue.Queue()  # 下载请求队列
         self._running = False
         self._thread: threading.Thread | None = None
         self._resync_requested = False  # 手动同步标志（API线程设置，feed线程执行）
         self._last_sync_time = 0.0
+        self._cached_trading_day: date | None = None  # 当前交易日缓存（feed线程刷新）
+        self._cached_trading_dates: list[date] = []  # 升序交易日历缓存（feed线程刷新）
         self._dao = BarDao(db_name=FEED_DB_NAME)
 
     @property
     def connected(self) -> bool:
         """数据服务是否已连接"""
         return self.api is not None and self._running
+
+    @property
+    def last_sync_time(self) -> float:
+        """上次成功同步的时间戳（假死守卫用，0表示尚未完成过同步）"""
+        return self._last_sync_time
+
+    def recent_completed_days(self, n: int = 3) -> list[date]:
+        """
+        最近n个已完成交易日（严格早于当前交易日）
+
+        Args:
+            n: 往回取的交易日个数
+
+        Returns:
+            升序交易日列表；日历缓存未就绪时为空列表
+        """
+        trading_day = self._cached_trading_day
+        if trading_day is None:
+            return []
+        prior = [d for d in self._cached_trading_dates if d < trading_day]
+        return prior[-n:]
 
     def start(self) -> None:
         """启动数据服务（后台线程）"""
@@ -182,7 +169,7 @@ class ManagerDataFeed:
         """
         请求全量同步（线程安全，手动同步接口使用）
 
-        feed线程在下一轮轮询时执行：补订阅新合约 + 全量K线落库（覆盖修正）
+        feed线程在下一轮轮询时执行：全量K线落库（覆盖修正）
 
         Returns:
             提示信息
@@ -191,6 +178,30 @@ class ManagerDataFeed:
             return "数据服务未连接，无法同步"
         self._resync_requested = True
         return "已触发同步，将在数秒内执行完成"
+
+    def request_bars(self, subs: list[tuple[str, str]]) -> list[tuple[str, str]]:
+        """
+        请求下载历史K线（Manager任务线程调用，feed线程异步消费）
+
+        已订阅或加载中的key忽略；feed未连接时忽略全部请求。
+
+        Args:
+            subs: (symbol, interval) 列表
+
+        Returns:
+            实际进入下载队列的key列表
+        """
+        if not self.connected:
+            return []
+        queued: list[tuple[str, str]] = []
+        for key in subs:
+            if key in self._klines or key in self._loading:
+                continue
+            self._request_queue.put(key)
+            queued.append(key)
+        if queued:
+            logger.info(f"ManagerDataFeed 收到历史K线下载请求: {queued}")
+        return queued
 
     # ==================== 内部实现 ====================
 
@@ -206,7 +217,7 @@ class ManagerDataFeed:
             asyncio.set_event_loop(None)
 
     async def _run_async(self) -> None:
-        """feed异步主逻辑：初始化feed库、连接tqsdk、订阅K线、循环检测新bar落库"""
+        """feed异步主逻辑：初始化feed库、连接tqsdk、循环消费下载请求与检测新bar落库"""
         try:
             # 初始化 feed 线程专用数据库实例（连接池绑定本线程事件循环）
             db_config = get_config_loader()._load_app_config().data_base
@@ -230,6 +241,8 @@ class ManagerDataFeed:
                     has_data = self.api.wait_update(deadline=time.time() + 3)
                     if has_data:
                         await self._push_new_bars()
+                    await self._process_requests()
+                    await self._check_loading()
                     if self._resync_requested or (
                         time.time() - self._last_sync_time > AUTO_SYNC_INTERVAL
                     ):
@@ -246,9 +259,61 @@ class ManagerDataFeed:
                 self.api = None
             logger.info("ManagerDataFeed 线程已退出")
 
+    async def _process_requests(self) -> None:
+        """消费下载请求队列：订阅并进入加载等待（feed线程调用）"""
+        while True:
+            try:
+                key = self._request_queue.get_nowait()
+            except queue.Empty:
+                return
+            if key in self._klines or key in self._loading:
+                continue
+            if await self._subscribe(*key):
+                self._loading[key] = time.time()
+
+    def _refresh_calendar(self) -> tuple[date | None, list[date]]:
+        """
+        计算并缓存当前交易日与交易日历（仅feed线程调用，TqApi非线程安全）
+
+        Returns:
+            (当前交易日, 升序交易日列表)；交易日获取失败返回(None, 旧日历缓存)
+        """
+        trading_day = self._get_trading_day()
+        if trading_day is None:
+            return None, self._cached_trading_dates
+        self._cached_trading_day = trading_day
+        dates = load_trading_dates(self.api)
+        if dates:
+            self._cached_trading_dates = dates
+        return trading_day, self._cached_trading_dates
+
+    async def _check_loading(self) -> None:
+        """轮询加载中的订阅：就绪后落库，超时放弃等待（由Manager任务重试）"""
+        if self.api is None or not self._loading:
+            return
+        ready_keys: list[tuple[str, str]] = []
+        for key, start in list(self._loading.items()):
+            kline = self._klines.get(key)
+            if kline is None:
+                continue
+            if self.api.is_serial_ready(kline):
+                ready_keys.append(key)
+            elif time.time() - start > LOAD_TIMEOUT:
+                self._loading.pop(key, None)
+                logger.warning(f"ManagerDataFeed 历史K线加载超时，放弃等待: {key[0]} {key[1]}")
+        if not ready_keys:
+            return
+        trading_day, trading_dates = self._refresh_calendar()
+        if trading_day is None:
+            return
+        for key in ready_keys:
+            count = await self._persist_klines([key], trading_day, trading_dates)
+            self._loading.pop(key, None)
+            logger.info(f"ManagerDataFeed 历史K线就绪并落库: {key[0]} {key[1]} {count}根")
+
     async def _subscribe(self, symbol: str, interval: str) -> bool:
         """
-        订阅K线（补齐新订阅）
+        订阅K线（仅下发订阅，数据加载由_check_loading轮询就绪后落库）
 
         Args:
             symbol: 项目合约代码（如IM2609）
@@ -268,13 +333,19 @@ class ManagerDataFeed:
             logger.warning(f"无法确定合约交易所，跳过订阅: {symbol}")
             return False
 
-        seconds = int(interval[1:]) * 60 if interval.upper().startswith("M") else 0
-        if seconds <= 0:
+        parsed = parse_interval(interval)
+        if parsed is None:
             logger.warning(f"不支持的K线周期，跳过: {symbol} {interval}")
             return False
+        minutes = parsed[1]
+        # 覆盖近3个交易日缺口检查：M1约2000根，长周期按分钟数折减（下限240根）
+        seconds = minutes * 60
+        data_length = max(BASE_DATA_LENGTH // minutes, MIN_DATA_LENGTH)
 
         try:
-            kline = self.api.get_kline_serial(tq_symbol, duration_seconds=seconds, data_length=720)
+            kline = self.api.get_kline_serial(
+                tq_symbol, duration_seconds=seconds, data_length=data_length
+            )
             self._klines[key] = kline
             logger.info(f"ManagerDataFeed 订阅K线: {tq_symbol} {interval}")
             return True
@@ -325,8 +396,10 @@ class ManagerDataFeed:
         new_bars: list[BarData] = []
         for (symbol, interval), kline in self._klines.items():
             if self.api.is_changing(kline.iloc[-1], "datetime"):
-                # 新bar出现，iloc[-2]为刚完成的bar
+                # 新bar出现，iloc[-2]为刚完成的bar（未加载行为负id，跳过）
                 row = kline.iloc[-2]
+                if row["id"] < 0:
+                    continue
                 bar_time = datetime.fromtimestamp(row["datetime"] / 1e9)
                 new_bars.append(
                     BarData(
@@ -347,31 +420,30 @@ class ManagerDataFeed:
             await self._dao.upsert_today_bars(FEED_ACCOUNT_ID, new_bars, trading_day)
             logger.debug(f"ManagerDataFeed 当日bar落库: {len(new_bars)}根")
 
-    @logger.catch(message="ManagerDataFeed 全量同步失败")
-    async def _sync_all(self) -> None:
+    async def _persist_klines(
+        self, keys: list[tuple[str, str]], trading_day: date, trading_dates: list[date]
+    ) -> int:
         """
-        全量同步（feed线程调用）：补订阅新合约 + 全量K线落库
+        将指定订阅的K线序列落库（历史表+当日表），跳过未加载行（负id）
 
-        历史段落 bars_history（官方数据覆盖修正），全部段落 bars_today（当日表，
-        过期数据由盘后任务清理，trading_day标记为当前交易日）。
+        Args:
+            keys: (symbol, interval) 列表
+            trading_day: 当前交易日
+            trading_dates: 升序交易日列表
+
+        Returns:
+            落库的历史bar根数
         """
-        self._last_sync_time = time.time()
-        # 1. 补订阅（支持换月后的新合约）
-        for symbol, interval in self._subscriptions_getter():
-            await self._subscribe(symbol, interval)
-        if self.api is None or not self._klines:
-            return
-        trading_day = self._get_trading_day()
-        if trading_day is None:
-            logger.warning("ManagerDataFeed 未获取到交易日，跳过全量同步")
-            return
-        trading_dates = load_trading_dates(self.api)
-        # 2. 全量落库
         history_rows: list[dict[str, Any]] = []
-        today_bars = []
-        for (symbol, interval), kline in self._klines.items():
+        today_bars: list[BarData] = []
+        for key in keys:
+            kline = self._klines.get(key)
+            if kline is None:
+                continue
+            symbol, interval = key
             for _, row in kline.iterrows():
-                if not row["volume"] or row["volume"] <= 0:
+                # 未加载行为负id，NaN价格行会导致数据库绑定失败，一并跳过
+                if row["id"] < 0 or pd.isna(row["volume"]) or row["volume"] <= 0:
                     continue
                 bar_time = datetime.fromtimestamp(row["datetime"] / 1e9)
                 history_rows.append(
@@ -408,9 +480,28 @@ class ManagerDataFeed:
             await self._dao.upsert_history_bars(history_rows, "tq")
         if today_bars:
             await self._dao.upsert_today_bars(FEED_ACCOUNT_ID, today_bars, trading_day)
-        logger.info(
-            f"ManagerDataFeed 全量同步完成: {len(self._klines)}个订阅, {len(history_rows)}根"
-        )
+        return len(history_rows)
+
+    @logger.catch(message="ManagerDataFeed 全量同步失败")
+    async def _sync_all(self) -> None:
+        """
+        全量同步（feed线程调用）：所有已订阅K线全量落库
+
+        历史段落 bars_history（官方数据覆盖修正），全部段落 bars_today（当日表，
+        过期数据由盘后任务清理，trading_day标记为当前交易日）。
+        """
+        self._last_sync_time = time.time()
+        if self.api is None:
+            return
+        # 日历先行：即使暂无订阅也预热交易日，避免冷启动依赖缺失
+        trading_day, trading_dates = self._refresh_calendar()
+        if trading_day is None:
+            logger.warning("ManagerDataFeed 未获取到交易日，跳过全量同步")
+            return
+        if not self._klines:
+            return
+        count = await self._persist_klines(list(self._klines), trading_day, trading_dates)
+        logger.info(f"ManagerDataFeed 全量同步完成: {len(self._klines)}个订阅, {count}根")
 
     def _get_trading_day(self) -> date | None:
         """

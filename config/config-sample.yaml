@@ -56,7 +56,7 @@ data_service:
     username: "xxx"
     password: "xxx"
 
-# 订阅配置
+# 订阅配置（可选：策略合约已按订阅自动落账，此段仅作兜底，生产环境建议留空）
 subs:
   subscribe_symbols:
     - "IC2606"
@@ -158,6 +158,15 @@ scheduler:
       job_description: 盘后通过米筐拉取订阅合约历史分钟K线落库，供CTP账户策略预热
       cron_expression: 30 16 * * mon-fri
       job_method: fetch_history_bars
+      enabled: true
+
+    # K线历史缺口同步
+    - job_id: sync_bar_history
+      job_name: K线历史缺口同步
+      job_group: 数据
+      job_description: 定期拉取Trader真实K线订阅并附加切换表前瞻合约，检查最近3个交易日历史K线缺口，经数据服务补齐
+      cron_expression: "0 */10 * * * *"  # 每10分钟
+      job_method: sync_bar_history
       enabled: true
 
 

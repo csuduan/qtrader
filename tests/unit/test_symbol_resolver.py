@@ -5,7 +5,7 @@ from pathlib import Path
 
 import pytest
 
-from qtrader.utils.symbol_resolver import resolve_symbol
+from qtrader.utils.symbol_resolver import resolve_symbol, upcoming_contracts
 
 TABLE_CSV = """variety,trading_day,main_contract
 IC,2026-11-20,IC2612
@@ -89,3 +89,31 @@ class TestResolveSymbol:
 
         monkeypatch.setattr(symbol_resolver, "get_config_loader", lambda: _FakeLoader())
         assert resolve_symbol("IC999", date(2026, 12, 3)) == "IC999"
+
+
+@pytest.mark.unit
+class TestUpcomingContracts:
+    """切换表前瞻合约查询"""
+
+    def test_upcoming_after_base_day_sorted(self, table: str):
+        """返回基准日之后的合约（按切换日升序去重）"""
+        assert upcoming_contracts("IC999", date(2026, 11, 15), table) == ["IC2612", "IC2703"]
+        assert upcoming_contracts("IC999", date(2026, 11, 25), table) == ["IC2703"]
+
+    def test_concrete_symbol_resolves_variety(self, table: str):
+        """具体合约代码取品种前导字母查表"""
+        assert upcoming_contracts("IC2612", date(2026, 11, 15), table) == ["IC2612", "IC2703"]
+        assert upcoming_contracts("IC2612", date(2026, 11, 25), table) == ["IC2703"]
+
+    def test_no_upcoming_returns_empty(self, table: str):
+        """无未来切换行返回空列表"""
+        assert upcoming_contracts("IC999", date(2027, 1, 1), table) == []
+        assert upcoming_contracts("AU999", date(2026, 11, 15), table) == []
+
+    def test_missing_table_returns_empty(self, tmp_path: Path):
+        """切换表文件不存在返回空列表"""
+        assert upcoming_contracts("IC999", date(2026, 12, 3), str(tmp_path / "missing.csv")) == []
+
+    def test_non_letter_symbol_returns_empty(self, table: str):
+        """无品种前导字母的代码返回空列表"""
+        assert upcoming_contracts("999", date(2026, 12, 3), table) == []

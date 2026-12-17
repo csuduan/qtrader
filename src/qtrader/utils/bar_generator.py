@@ -102,6 +102,30 @@ class BarGenerator:
         logger.debug(f"订阅bar: {self.std_symbol} {interval_str}")
         return True
 
+    def unsubscribe(self, interval_str: str) -> bool:
+        """
+        退订指定周期的bar
+
+        Args:
+            interval_str: 周期字符串，如 "M1"
+
+        Returns:
+            是否成功
+        """
+        parsed = parse_interval(interval_str)
+        if not parsed:
+            logger.warning(f"不支持的周期: {interval_str}")
+            return False
+
+        interval_value = parsed[0].value
+        self._subscribed_intervals.pop(interval_value, None)
+        self._callbacks.pop(interval_value, None)
+        self._current_bars.pop(interval_value, None)
+        self._completed_bars.pop(interval_value, None)
+
+        logger.debug(f"退订bar: {self.std_symbol} {interval_str}")
+        return True
+
     def update_tick(self, tick: TickData) -> list[BarData]:
         """
         更新tick数据，生成bar
@@ -387,7 +411,8 @@ class MultiSymbolBarGenerator:
         """
         results = {}
 
-        for std_symbol, generator in self._generators.items():
+        # 按快照迭代：tick回调在CTP线程，退订在事件循环线程，避免迭代中被修改
+        for std_symbol, generator in list(self._generators.items()):
             if tick.symbol == std_symbol:
                 completed = generator.update_tick(tick)
                 if completed:

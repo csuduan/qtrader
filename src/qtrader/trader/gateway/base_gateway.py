@@ -329,6 +329,28 @@ class BaseGateway(ABC):
         """
         pass
 
+    def get_bar_subscriptions(self) -> list[str]:
+        """
+        获取当前K线订阅列表（供 Manager 汇总后同步历史K线）
+
+        Returns:
+            list[str]: K线订阅列表，格式 "合约-周期"（如 IC2703-M1）
+        """
+        return []
+
+    def prune_bar_subscriptions(self, keep: set[str]) -> list[str]:
+        """
+        退订不在保留集合中的K线订阅（行情订阅不退订：旧合约平仓仍需对手价）
+
+        Args:
+            keep: 保留的K线订阅集合，格式 "合约-周期"
+
+        Returns:
+            list[str]: 已退订的K线订阅列表，格式 "合约-周期"
+        """
+        del keep  # 默认网关不支持K线退订
+        return []
+
     @abstractmethod
     def send_order(self, req: OrderRequest) -> OrderData | None:
         """
