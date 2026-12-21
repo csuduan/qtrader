@@ -185,7 +185,7 @@ class Trader:
             from qtrader.utils.config_loader import get_config_loader
 
             loader = get_config_loader()
-            app_config = loader._load_app_config()
+            app_config = loader.get_app_config()
             scheduler_config = app_config.account_scheduler
         except Exception as e:
             logger.warning("Trader [{}] 无法加载全局定时任务配置: {!r}", self.account_id, e)
@@ -240,7 +240,7 @@ class Trader:
 
         # 从全局配置获取数据库连接
         loader = get_config_loader()
-        app_config = loader._load_app_config()
+        app_config = loader.get_app_config()
         db_config = app_config.data_base
         if db_config is None:
             raise RuntimeError("全局配置缺少 data_base 数据库配置")

@@ -53,7 +53,7 @@ class TargetPosManager:
             raise ValueError("账户配置缺少 account_id")
         self.account_id: str = config.account_id
 
-        app_config: AppConfig = get_config_loader()._load_app_config()
+        app_config: AppConfig = get_config_loader().get_app_config()
         self.target_pos_dir: str = app_config.paths.target_pos
         self.switch_pos_dir: str = app_config.paths.switch_pos
 

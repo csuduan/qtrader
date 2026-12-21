@@ -68,7 +68,7 @@ class SwitchPosManager:
         self.config: AccountConfig = config
         self.trading_engine: TradingEngine = trading_engine
         # 从全局配置获取路径
-        app_config = get_config_loader()._load_app_config()
+        app_config = get_config_loader().get_app_config()
         self.switchPos_files_dir = app_config.paths.switch_pos
         self.working = False
         self.running_instructions: list[RotationInstructionPo] | None = None

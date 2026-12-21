@@ -89,7 +89,7 @@ class TestSwitchMgrInit:
     def test_init_loads_paths_from_app_config(self):
         """初始化时应从全局配置读取换仓目录并重置各状态位"""
         with patch("qtrader.trader.switch_mgr.get_config_loader") as loader:
-            loader.return_value._load_app_config.return_value = Mock(
+            loader.return_value.get_app_config.return_value = Mock(
                 paths=Mock(switch_pos="/tmp/orders")
             )
             mgr = SwitchPosManager(MagicMock(), MagicMock())

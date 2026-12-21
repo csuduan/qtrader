@@ -60,7 +60,7 @@ async def main_async(args: Namespace) -> None:
         sys.exit(1)
 
     # 从全局配置获取路径
-    app_config = get_config_loader()._load_app_config()
+    app_config = get_config_loader().get_app_config()
     socket_dir_abs = Path(config.socket.socket_dir).expanduser().resolve()
     socket_dir_abs.mkdir(parents=True, exist_ok=True)
     pid_file = socket_dir_abs / f"qtrader_{account_id}.pid"
