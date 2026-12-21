@@ -129,8 +129,9 @@ class StrategyManager:
         if reload_params:
             load_strategy_params(strategy.config, strategy.strategy_id)
         inited = await strategy.init(self.trading_engine.trading_day)
-        # 换月后合约可能已切换，确保新合约行情已订阅
-        self.ensure_symbol_subscription(strategy)
+        # 换月后合约可能已切换，确保新合约行情已订阅（init失败不订阅）
+        if inited:
+            self.ensure_symbol_subscription(strategy)
         return inited
 
     def ensure_symbol_subscription(self, strategy: BaseStrategy) -> None:

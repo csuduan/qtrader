@@ -227,6 +227,25 @@ class TestAsymSignal:
         assert strategy.param.symbol == "IC2612"
         assert strategy.config.params["symbol"] == "IC2612"
 
+    def test_init_rejects_unresolvable_symbol(
+        self, strategy: AsymStrategy, tmp_path, monkeypatch: pytest.MonkeyPatch
+    ):
+        """切换表不可用（如旧版中文表头）时连续代码解析失败，init拒绝"""
+        table = tmp_path / "main_contract.csv"
+        table.write_text("品种,交易日,主力合约\nIC,2026-11-20,IC2612\n", encoding="utf-8")
+
+        class _FakeLoader:
+            def main_contract_table_path(self):
+                return table
+
+        monkeypatch.setattr(
+            "qtrader.utils.symbol_resolver.get_config_loader", lambda: _FakeLoader()
+        )
+        strategy.config.params["symbol"] = "IC999"
+        start_day(strategy, DAY1)
+        assert strategy.enabled is False
+        assert strategy.symbol == "IC2612"  # 保持构造时的原合约，未被未解析的连续代码覆盖
+
     def test_long_and_short_signal(self, strategy: AsymStrategy):
         start_day(strategy, DAY1)
         feed_long_morning(strategy, DAY1)

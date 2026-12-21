@@ -29,6 +29,11 @@ _VARIETY_PREFIX = re.compile(r"^([A-Za-z]+)")
 _table_cache: TTLCache[str, list[dict[str, str]]] = TTLCache(maxsize=10, ttl=60)
 
 
+def is_continuous_code(symbol: str) -> bool:
+    """判断是否主力连续代码（品种字母+999，如IC999）"""
+    return bool(_MAGIC_SYMBOL.match(symbol))
+
+
 def _load_switch_table(table_path: str) -> list[dict[str, str]]:
     """加载主力切换表CSV（带TTL缓存），文件缺失/异常返回空表"""
     if table_path in _table_cache:

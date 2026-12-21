@@ -24,7 +24,7 @@ from qtrader.trader.order_cmd import OrderCmd
 from qtrader.trader.strategy import state_cache
 from qtrader.utils.config_loader import StrategyConfig
 from qtrader.utils.logger import get_logger
-from qtrader.utils.symbol_resolver import resolve_symbol
+from qtrader.utils.symbol_resolver import is_continuous_code, resolve_symbol
 
 if TYPE_CHECKING:
     from qtrader.models.object import PositionData
@@ -257,7 +257,15 @@ class BaseStrategy:
         # 解析参数
         if self.config.params:
             self.param = BaseParam.model_validate(self.config.params)
-            self.symbol = self._resolve_param_symbol(self.param.symbol)
+            resolved = self._resolve_param_symbol(self.param.symbol)
+            if resolved is None:
+                # 连续代码解析失败（切换表缺失/表头不符等），拒绝init避免跑在不存在的合约上
+                self.enabled = False
+                logger.error(
+                    f"策略 [{self.strategy_id}] 主力连续代码解析失败，拒绝init: {self.param.symbol}"
+                )
+                return False
+            self.symbol = resolved
             self.volume = self.param.volume
         else:
             self.enabled = False
@@ -461,10 +469,20 @@ class BaseStrategy:
         self.save_state()
         logger.info(f"策略 [{self.strategy_id}] 参数已更新: {params}")
 
-    def _resolve_param_symbol(self, symbol: str) -> str:
-        """解析参数中的主力连续代码（如IC999）为当前交易日实际合约，并回写参数"""
+    def _resolve_param_symbol(self, symbol: str) -> str | None:
+        """
+        解析参数中的主力连续代码（如IC999）为当前交易日实际合约，并回写参数
+
+        连续代码解析失败时返回None（fail-fast，由调用方拒绝init或保持原合约）。
+
+        Returns:
+            实际合约代码；非连续代码原样返回；连续代码查表失败返回None
+        """
         day = self.trading_day.date() if self.trading_day else datetime.now().date()
         resolved = resolve_symbol(symbol, day)
+        if is_continuous_code(symbol) and resolved == symbol:
+            # resolve_symbol查表失败时原样返回连续代码，视为解析失败
+            return None
         # 连续代码仅保留在配置文件（yaml_params快照/CSV），加载后参数统一为实际合约；
         # 重载时从快照重读连续代码重新查表，实现换月跟随
         if resolved != symbol and self.param:
@@ -477,6 +495,11 @@ class BaseStrategy:
         if not self.param or not self.param.symbol:
             return
         new_symbol = self._resolve_param_symbol(self.param.symbol)
+        if new_symbol is None:
+            logger.error(
+                f"策略 [{self.strategy_id}] 主力连续代码解析失败，保持原合约: {self.param.symbol}"
+            )
+            return
         if new_symbol == self.symbol:
             return
         old_symbol = self.symbol

@@ -368,6 +368,63 @@ class TestBaseStrategyUpdateParams:
         strategy.strategy_manager.ensure_symbol_subscription.assert_not_called()
 
 
+# ==================== TestContinuousCodeFailFast ====================
+
+
+@pytest.mark.unit
+class TestContinuousCodeFailFast:
+    """主力连续代码解析失败 fail-fast（拒绝init/保持原合约）"""
+
+    @staticmethod
+    def _patch_resolve(monkeypatch: pytest.MonkeyPatch, resolved: str) -> None:
+        """mock掉查表，resolved即解析结果（查表失败时resolve_symbol原样返回入参）"""
+        monkeypatch.setattr(
+            "qtrader.trader.strategy.base_strategy.resolve_symbol",
+            lambda symbol, day: resolved,
+        )
+
+    def test_init_rejects_unresolvable_continuous_code(self, strategy_config, monkeypatch):
+        """连续代码查表失败：init拒绝，enabled置False"""
+        strategy_config.params["symbol"] = "IC999"
+        strategy = BaseStrategy(strategy_id="ic999_strategy", strategy_config=strategy_config)
+        strategy.strategy_manager = MagicMock()
+        self._patch_resolve(monkeypatch, "IC999")  # 模拟查表失败原样返回
+
+        assert asyncio.run(strategy.init(datetime.now())) is False
+        assert strategy.enabled is False
+        assert strategy.symbol == "IC999"  # 构造时的原始配置值，未被解析覆盖
+        strategy.strategy_manager.ensure_symbol_subscription.assert_not_called()
+
+    def test_init_resolves_continuous_code(self, strategy, monkeypatch):
+        """连续代码解析成功：init通过并回写实际合约"""
+        strategy.config.params["symbol"] = "IC999"
+        self._patch_resolve(monkeypatch, "IC2703")
+
+        assert asyncio.run(strategy.init(datetime.now())) is True
+        assert strategy.symbol == "IC2703"
+        assert strategy.param.symbol == "IC2703"
+        assert strategy.config.params["symbol"] == "IC2703"
+
+    def test_concrete_symbol_passes_through(self, strategy, monkeypatch):
+        """具体合约非连续代码，不判失败原样通过"""
+        self._patch_resolve(monkeypatch, "SHFE.rb2505")  # 原样返回
+
+        assert asyncio.run(strategy.init(datetime.now())) is True
+        assert strategy.symbol == "SHFE.rb2505"
+
+    def test_sync_symbol_keeps_old_on_failure(self, strategy, monkeypatch):
+        """盘中参数更新遇到解析失败：保持原合约，其他参数照常生效"""
+        asyncio.run(strategy.init(datetime.now()))
+        strategy.param.symbol = "IC999"
+        strategy.config.params["symbol"] = "IC999"
+        self._patch_resolve(monkeypatch, "IC999")
+
+        strategy.update_params({"volume": 10})
+
+        assert strategy.symbol == "SHFE.rb2505"  # 原合约保持
+        assert strategy.param.volume == 10
+
+
 # ==================== TestBaseStrategyUpdateSignal ====================
 
 
@@ -457,10 +514,20 @@ class TestBaseStrategyUpdateSignal:
         strategy.signals = [
             Signal(signal_id="l", entry_volume=2, entry_filled_volume=2),  # 多2
             Signal(signal_id="s", entry_volume=-3, entry_filled_volume=1),  # 空1（部分建仓）
-            Signal(signal_id="x", entry_volume=1, entry_filled_volume=1,
-                   exit_date="2026-12-01", exit_filled_volume=1),  # 已了结
-            Signal(signal_id="e", entry_volume=2, entry_filled_volume=2,
-                   exit_date="2026-12-01", exit_filled_volume=1),  # 退出中，剩1多
+            Signal(
+                signal_id="x",
+                entry_volume=1,
+                entry_filled_volume=1,
+                exit_date="2026-12-01",
+                exit_filled_volume=1,
+            ),  # 已了结
+            Signal(
+                signal_id="e",
+                entry_volume=2,
+                entry_filled_volume=2,
+                exit_date="2026-12-01",
+                exit_filled_volume=1,
+            ),  # 退出中，剩1多
         ]
         assert strategy.signal_net_volume() == 2 - 1 + 1
         assert strategy.signal_net_volume() != 0
@@ -578,12 +645,18 @@ class TestSignalPersistence:
         """有效信号口径：未完结的 + 完结日期等于今天的；更早的完结信号不写"""
         strategy.trading_day = datetime(2026, 12, 1)
         kept_today = Signal(
-            signal_id="k1", entry_volume=1, entry_filled_volume=1,
-            exit_date="2026-12-01", exit_filled_volume=1,
+            signal_id="k1",
+            entry_volume=1,
+            entry_filled_volume=1,
+            exit_date="2026-12-01",
+            exit_filled_volume=1,
         )
         dropped = Signal(
-            signal_id="d1", entry_volume=1, entry_filled_volume=1,
-            exit_date="2026-11-30", exit_filled_volume=1,
+            signal_id="d1",
+            entry_volume=1,
+            entry_filled_volume=1,
+            exit_date="2026-11-30",
+            exit_filled_volume=1,
         )
         holding = Signal(signal_id="h1", entry_volume=1, entry_filled_volume=1)
         strategy.signals = [kept_today, dropped, holding]
@@ -845,7 +918,10 @@ class TestDynamicCloseDecision:
         self._use_cffex(strategy)
         strategy.trading_engine.get_position.return_value = None
         sig = Signal(
-            signal_id="s1", symbol="IM2612", entry_volume=1, entry_filled_volume=1,
+            signal_id="s1",
+            symbol="IM2612",
+            entry_volume=1,
+            entry_filled_volume=1,
             exit_date="2026-11-30",
         )
 
@@ -859,7 +935,10 @@ class TestDynamicCloseDecision:
         await strategy.init(datetime.now())
         strategy.param.lock_position = True  # fixture合约为SHFE
         sig = Signal(
-            signal_id="s1", symbol="rb2505", entry_volume=1, entry_filled_volume=1,
+            signal_id="s1",
+            symbol="rb2505",
+            entry_volume=1,
+            entry_filled_volume=1,
             exit_date="2026-11-30",
         )
 
@@ -874,7 +953,10 @@ class TestDynamicCloseDecision:
         strategy.param.lock_position = True
         strategy.trading_engine = None
         sig = Signal(
-            signal_id="s1", symbol="IM2612", entry_volume=1, entry_filled_volume=1,
+            signal_id="s1",
+            symbol="IM2612",
+            entry_volume=1,
+            entry_filled_volume=1,
             exit_date="2026-11-30",
         )
 
@@ -947,11 +1029,17 @@ class TestCmdRemark:
             symbol="IM2612", exchange=Exchange.CFFEX, pos_long_td=1, pos_short_td=1
         )
         long_sig = Signal(
-            signal_id="L", symbol="IM2612", entry_volume=1, entry_filled_volume=1,
+            signal_id="L",
+            symbol="IM2612",
+            entry_volume=1,
+            entry_filled_volume=1,
             exit_date="2026-11-30",
         )
         short_sig = Signal(
-            signal_id="S", symbol="IM2612", entry_volume=-1, entry_filled_volume=1,
+            signal_id="S",
+            symbol="IM2612",
+            entry_volume=-1,
+            entry_filled_volume=1,
             exit_date="2026-11-30",
         )
 
@@ -960,10 +1048,14 @@ class TestCmdRemark:
 
         # 平多本意 → 实际开空；平空本意 → 实际开多
         assert (long_cmd.offset, long_cmd.direction, long_cmd.remark) == (
-            Offset.OPEN, Direction.SELL, "信号：平多头(锁仓)",
+            Offset.OPEN,
+            Direction.SELL,
+            "信号：平多头(锁仓)",
         )
         assert (short_cmd.offset, short_cmd.direction, short_cmd.remark) == (
-            Offset.OPEN, Direction.BUY, "信号：平空头(锁仓)",
+            Offset.OPEN,
+            Direction.BUY,
+            "信号：平空头(锁仓)",
         )
 
     @pytest.mark.asyncio
@@ -1911,9 +2003,7 @@ class TestStateRestore:
         """restore_positions只消费一次缓存持仓，重复调用不复活"""
         asyncio.run(strategy.init(datetime.now()))
         strategy._positions = {
-            "SHFE.rb2505": PositionData(
-                symbol="SHFE.rb2505", exchange=Exchange.SHFE, pos_long_yd=2
-            )
+            "SHFE.rb2505": PositionData(symbol="SHFE.rb2505", exchange=Exchange.SHFE, pos_long_yd=2)
         }
         strategy.save_state()
 

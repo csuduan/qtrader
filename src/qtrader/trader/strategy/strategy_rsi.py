@@ -110,7 +110,15 @@ class RsiStrategy(BaseStrategy):
         # 创建RsiParam实例
         if self.config.params and len(self.config.params) > 0:
             self.param: RsiParam = RsiParam(**self.config.params)
-            self.symbol = self._resolve_param_symbol(self.param.symbol)
+            resolved = self._resolve_param_symbol(self.param.symbol)
+            if resolved is None:
+                # 连续代码解析失败，拒绝init避免跑在不存在的合约上
+                self.enabled = False
+                logger.error(
+                    f"策略 [{self.strategy_id}] 主力连续代码解析失败，拒绝init: {self.param.symbol}"
+                )
+                return False
+            self.symbol = resolved
             self.volume = self.param.volume
             self.param.lock_position = True
         else:
