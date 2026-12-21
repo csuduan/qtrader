@@ -85,7 +85,7 @@ class JobManager:
         if not positions:
             logger.info("当前没有持仓，导出空持仓文件")
         # 准备导出目录
-        app_config = get_config_loader()._load_app_config()
+        app_config = get_config_loader().get_app_config()
         export_dir = Path(app_config.paths.export)
         export_dir.mkdir(parents=True, exist_ok=True)
         # 生成文件名
@@ -303,7 +303,7 @@ class JobManager:
         else:
             logger.info("开盘检查：交易接口已连接")
         # 2. 换仓文件导入检查（如果配置了换仓目录）
-        app_config = get_config_loader()._load_app_config()
+        app_config = get_config_loader().get_app_config()
         if app_config.paths.switch_pos:
             await self._check_switchpos_import(now)
         # 3. 参数文件更新检查（如果配置了参数目录）
@@ -367,7 +367,7 @@ class JobManager:
             return missing_files
 
         try:
-            app_config = get_config_loader()._load_app_config()
+            app_config = get_config_loader().get_app_config()
             params_dir = Path(app_config.paths.params)
 
             for strategy_id, strategy_config in self.config.strategies.items():

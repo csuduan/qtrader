@@ -20,8 +20,8 @@ STATE_VERSION = 1
 
 
 def cache_dir() -> Path:
-    """缓存根目录（全局配置 paths.strategy）"""
-    return Path(get_config_loader()._load_app_config().paths.strategy)
+    """缓存根目录（全局配置 paths.strategy，走运行时快照避免每次保存重读配置）"""
+    return Path(get_config_loader().get_app_config().paths.strategy)
 
 
 def cache_path(account_id: str, strategy_id: str) -> Path:

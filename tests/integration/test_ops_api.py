@@ -68,7 +68,7 @@ def make_param_dict(key: str = "risk_ratio", value: str = "0.8") -> dict:
 def log_dir(tmp_path):
     """将 log 路由的日志目录指到 tmp_path，并预置账户日志目录"""
     config_loader = MagicMock()
-    config_loader._load_app_config.return_value = SimpleNamespace(
+    config_loader.get_app_config.return_value = SimpleNamespace(
         paths=SimpleNamespace(logs=str(tmp_path))
     )
     account_dir = tmp_path / "DQ"

@@ -69,7 +69,7 @@ def load_strategy_params(
 
         # 构建完整路径
         if params_dir is None:
-            app_config = get_config_loader()._load_app_config()
+            app_config = get_config_loader().get_app_config()
             params_dir = app_config.paths.params
         csv_path = os.path.join(params_dir, params_file)
 

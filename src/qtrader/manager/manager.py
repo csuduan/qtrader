@@ -1125,7 +1125,7 @@ class TradingManager:
         from qtrader.utils.config_loader import get_config_loader
 
         loader = get_config_loader()
-        app_config = loader._load_app_config()
+        app_config = loader.get_app_config()
         data_service = getattr(app_config, "data_service", None)
         if not data_service or not isinstance(data_service, dict):
             return None

@@ -418,6 +418,21 @@ class ConfigLoader:
 
         return self.app_config
 
+    def get_app_config(self) -> AppConfig:
+        """
+        全局配置运行时快照（首次调用加载并缓存，此后直接返回）
+
+        运行时读路径类配置（策略缓存目录、切换表路径、导出目录等）一律走此快照，
+        避免交易热路径反复读盘并重复解析subs连续代码；连续代码解析仅发生在
+        配置加载点（程序启动装配、load_config首次加载）。
+
+        Returns:
+            AppConfig: 已缓存的全局配置（未加载时懒加载一次）
+        """
+        if not self.app_config:
+            self.app_config = self._load_app_config()
+        return self.app_config
+
     def load_trader_config(self, acct_id: str) -> TraderConfig:
         """加载交易器配置（包含socket配置）"""
         acct_config = self._load_account_config(acct_id)
@@ -425,7 +440,7 @@ class ConfigLoader:
             raise ValueError(f"未找到账户 [{acct_id}] 的配置")
         # 将AccountConfig转换为TraderConfig
         trader_config = TraderConfig.model_validate(acct_config.model_dump())
-        app_config = self._load_app_config()
+        app_config = self.get_app_config()
         trader_config.socket = app_config.socket
         # 如果 trading 配置不存在，则使用app的默认值
         if not trader_config.trading:
@@ -499,7 +514,7 @@ class ConfigLoader:
             账户配置文件目录
         """
         try:
-            accounts = self._load_app_config().paths.accounts
+            accounts = self.get_app_config().paths.accounts
         except FileNotFoundError:
             accounts = None
         return Path(accounts) if accounts else self.config_dir
@@ -520,7 +535,7 @@ class ConfigLoader:
             切换表路径，config.yaml缺失时返回None
         """
         try:
-            paths = self._load_app_config().paths
+            paths = self.get_app_config().paths
         except FileNotFoundError:
             return None
         return self._switch_table_path(paths)
@@ -565,7 +580,7 @@ class ConfigLoader:
         from qtrader.utils.params_loader import load_strategy_params
 
         try:
-            params_dir = self._load_app_config().paths.params
+            params_dir = self.get_app_config().paths.params
         except FileNotFoundError:
             return
         for strategy_id, strategy in account.strategies.items():

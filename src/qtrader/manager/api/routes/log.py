@@ -39,7 +39,7 @@ def _validate_safe_name(value: str, field: str) -> str | None:
 
 def get_log_dir() -> Path:
     """获取日志目录"""
-    app_config = get_config_loader()._load_app_config()
+    app_config = get_config_loader().get_app_config()
     log_dir = Path(app_config.paths.logs).expanduser().resolve()
     return log_dir
 

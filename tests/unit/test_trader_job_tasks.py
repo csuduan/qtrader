@@ -48,7 +48,7 @@ def app_paths(tmp_path, monkeypatch):
         params=str(tmp_path / "params"),
     )
     loader = MagicMock()
-    loader._load_app_config.return_value = SimpleNamespace(paths=paths)
+    loader.get_app_config.return_value = SimpleNamespace(paths=paths)
     with patch("qtrader.trader.job_mgr.get_config_loader", return_value=loader):
         yield paths
 

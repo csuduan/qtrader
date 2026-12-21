@@ -418,7 +418,7 @@ class TestParamLoading:
             patch("qtrader.utils.params_loader._csv_cache", {}),
             patch("qtrader.utils.params_loader.get_config_loader") as mock_loader,
         ):
-            mock_loader.return_value._load_app_config.return_value = app_config
+            mock_loader.return_value.get_app_config.return_value = app_config
             params = load_strategy_params(config, "rsi_001")
 
         assert params["rsi_period"] == "14"
@@ -446,7 +446,7 @@ class TestParamLoading:
             patch("qtrader.utils.params_loader._csv_cache", {}),
             patch("qtrader.utils.params_loader.get_config_loader") as mock_loader,
         ):
-            mock_loader.return_value._load_app_config.return_value = app_config
+            mock_loader.return_value.get_app_config.return_value = app_config
             params = load_strategy_params(config, "rsi_001")
 
         assert params == {"symbol": "IM999", "volume": 1}
@@ -468,7 +468,7 @@ class TestParamLoading:
             patch("qtrader.utils.params_loader._csv_cache", {}),
             patch("qtrader.utils.params_loader.get_config_loader") as mock_loader,
         ):
-            mock_loader.return_value._load_app_config.return_value = app_config
+            mock_loader.return_value.get_app_config.return_value = app_config
             params = load_strategy_params(config, "rsi_001")
 
         # strategy_id列为CSV行自带字段，随行进入params（原有行为）

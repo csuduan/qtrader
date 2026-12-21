@@ -220,7 +220,7 @@ class ManagerDataFeed:
         """feed异步主逻辑：初始化feed库、连接tqsdk、循环消费下载请求与检测新bar落库"""
         try:
             # 初始化 feed 线程专用数据库实例（连接池绑定本线程事件循环）
-            db_config = get_config_loader()._load_app_config().data_base
+            db_config = get_config_loader().get_app_config().data_base
             if db_config:
                 await init_async_database(
                     build_async_db_url(db_config),

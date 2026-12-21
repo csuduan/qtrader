@@ -487,6 +487,39 @@ class TestConfigLoader:
 
         assert config1 is config2
 
+    def test_get_app_config_loads_once(self, temp_config_dir, sample_config_yaml):
+        """get_app_config() 运行时快照只加载一次（热路径不反复读盘）"""
+        config_file = temp_config_dir / "config.yaml"
+        with open(config_file, "w", encoding="utf-8") as f:
+            yaml.dump(sample_config_yaml, f)
+
+        loader = ConfigLoader(config_dir=str(temp_config_dir))
+        calls = 0
+        original = loader._load_app_config
+
+        def counting_load():
+            nonlocal calls
+            calls += 1
+            return original()
+
+        loader._load_app_config = counting_load  # type: ignore[method-assign]
+
+        config1 = loader.get_app_config()
+        config2 = loader.get_app_config()
+
+        assert config1 is config2
+        assert calls == 1
+
+    def test_get_app_config_reuses_load_config_snapshot(self, temp_config_dir, sample_config_yaml):
+        """load_config() 已加载时，get_app_config() 直接复用同一快照"""
+        config_file = temp_config_dir / "config.yaml"
+        with open(config_file, "w", encoding="utf-8") as f:
+            yaml.dump(sample_config_yaml, f)
+
+        loader = ConfigLoader(config_dir=str(temp_config_dir))
+
+        assert loader.get_app_config() is loader.load_config()
+
     def test_load_config_resolves_subs_magic_symbols(self, temp_config_dir, sample_config_yaml):
         """全局subs中的主力连续代码（IC999）在配置加载时解析为实际合约"""
         table = temp_config_dir / "main_contract.csv"

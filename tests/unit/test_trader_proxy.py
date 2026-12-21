@@ -36,7 +36,7 @@ async def proxy(tmp_path):
         patch("qtrader.manager.trader_proxy.get_config_loader") as mock_loader,
         patch("qtrader.manager.trader_proxy.ctx") as mock_ctx,
     ):
-        mock_loader.return_value._load_app_config.return_value = Mock(
+        mock_loader.return_value.get_app_config.return_value = Mock(
             paths=Mock(socket_dir=str(tmp_path))
         )
         mock_ctx.get_event_engine.return_value = MagicMock()

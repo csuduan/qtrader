@@ -74,7 +74,7 @@ class TraderProxy:
         # ==================== 进程管理 ====================
         self._created_process: bool = False
         # 从全局配置获取 socket_dir
-        app_config = get_config_loader()._load_app_config()
+        app_config = get_config_loader().get_app_config()
         socket_dir = app_config.paths.socket_dir
         socket_dir_abs = Path(socket_dir).expanduser().resolve()
         self.socket_path = str(socket_dir_abs / f"qtrader_{self.account_id}.sock")
