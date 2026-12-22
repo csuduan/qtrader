@@ -1132,20 +1132,11 @@ class BaseStrategy:
         pass
 
     async def on_bar(self, bar: BarData) -> None:
-        """Bar行情回调（统一入口：过滤非本策略合约、记录收bar日志，子类实现_on_bar）"""
-        if bar.symbol != self.symbol:
-            return
+        """Bar行情回调：记录收bar日志（子类覆写时在合约过滤后调用await super().on_bar(bar)）"""
         logger.info(
             f"策略 [{self.strategy_id}] 收到新bar: {bar.symbol} {bar.interval} {bar.datetime} "
             f"open:{bar.open_price} close:{bar.close_price} update:{bar.update_time} type:{bar.type}"
         )
-        try:
-            await self._on_bar(bar)
-        except Exception:
-            logger.exception("策略 [{}] on_bar 异常", self.strategy_id)
-
-    async def _on_bar(self, bar: BarData) -> None:
-        """K线处理钩子（子类覆盖；入参已过滤为本策略合约）"""
 
     async def on_order(self, order: OrderData) -> None:
         """订单状态回调（异步版本）"""

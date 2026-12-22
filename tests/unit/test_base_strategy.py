@@ -2049,53 +2049,33 @@ class TestStateRestore:
         assert fresh.opening_paused is True
 
 
-# ==================== Test OnBar Template ====================
+# ==================== Test OnBar Log ====================
 
 
 @pytest.mark.unit
-class TestOnBarTemplate:
-    """on_bar统一入口（模板方法）：合约过滤、收bar日志、异常兜底，子类实现_on_bar钩子"""
-
-    @staticmethod
-    def _bar(symbol: str = "SHFE.rb2505") -> BarData:
-        return BarData(
-            symbol=symbol,
-            interval="M1",
-            datetime=datetime(2026, 12, 22, 10, 0),
-            open_price=3500.0,
-            high_price=3510.0,
-            low_price=3490.0,
-            close_price=3505.0,
-        )
+class TestOnBarLog:
+    """on_bar收bar日志：基类实现，子类在合约过滤后经super().on_bar(bar)复用"""
 
     @pytest.mark.asyncio
-    async def test_foreign_symbol_filtered(self, strategy: BaseStrategy):
-        """非本策略合约的bar不进入_on_bar钩子"""
-        hook = AsyncMock()
-        strategy._on_bar = hook  # type: ignore[method-assign]
+    async def test_base_on_bar_logs_received_bar(self, strategy: BaseStrategy):
+        """基类on_bar记录收bar日志（合约、周期、收盘价）"""
+        from loguru import logger
 
-        await strategy.on_bar(self._bar(symbol="CFFEX.IC2703"))
+        records: list[str] = []
+        sink_id = logger.add(lambda m: records.append(str(m)), level="INFO")
+        try:
+            await strategy.on_bar(
+                BarData(
+                    symbol="SHFE.rb2505",
+                    interval="M1",
+                    datetime=datetime(2026, 12, 22, 10, 0),
+                    open_price=3500.0,
+                    high_price=3510.0,
+                    low_price=3490.0,
+                    close_price=3505.0,
+                )
+            )
+        finally:
+            logger.remove(sink_id)
 
-        hook.assert_not_awaited()
-
-    @pytest.mark.asyncio
-    async def test_matching_symbol_dispatches_to_hook(self, strategy: BaseStrategy):
-        """本策略合约的bar分发给_on_bar钩子"""
-        hook = AsyncMock()
-        strategy._on_bar = hook  # type: ignore[method-assign]
-        bar = self._bar()
-
-        await strategy.on_bar(bar)
-
-        hook.assert_awaited_once_with(bar)
-
-    @pytest.mark.asyncio
-    async def test_hook_exception_caught(self, strategy: BaseStrategy):
-        """_on_bar钩子抛异常由基类兜底记录，不向调用方传播"""
-
-        async def boom(bar: BarData) -> None:
-            raise RuntimeError("策略逻辑异常")
-
-        strategy._on_bar = boom  # type: ignore[method-assign]
-
-        await strategy.on_bar(self._bar())  # 不应抛出
+        assert any("收到新bar" in m and "SHFE.rb2505" in m and "3505.0" in m for m in records)

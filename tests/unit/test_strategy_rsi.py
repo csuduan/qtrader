@@ -701,3 +701,39 @@ class TestSymbolResolution:
         assert asyncio.run(s.init(datetime(2026, 12, 3))) is False
         assert s.enabled is False
         assert s.symbol == "IM999"  # 未被解析覆盖
+
+
+@pytest.mark.unit
+class TestOnBarFilterAndGuard:
+    """on_bar合约过滤与异常兜底（收bar日志经super().on_bar(bar)复用基类实现）"""
+
+    @staticmethod
+    def _feed_collecting(strategy: RsiStrategy, symbol: str) -> list[str]:
+        """喂一根bar并返回期间收集到的INFO日志"""
+        from loguru import logger
+
+        records: list[str] = []
+        sink_id = logger.add(lambda m: records.append(str(m)), level="INFO")
+        try:
+            asyncio.run(strategy.on_bar(make_bar(datetime(2026, 12, 22, 9, 31), symbol=symbol)))
+        finally:
+            logger.remove(sink_id)
+        return records
+
+    def test_own_symbol_bar_logged(self, strategy):
+        """本策略合约的bar记录收bar日志"""
+        strategy.trading_day = datetime(2026, 12, 22)
+        records = self._feed_collecting(strategy, "IM2603")
+        assert any("收到新bar" in m and "IM2603" in m for m in records)
+
+    def test_foreign_symbol_bar_not_logged(self, strategy):
+        """非本策略合约的bar被过滤：不记日志也不处理"""
+        strategy.trading_day = datetime(2026, 12, 22)
+        records = self._feed_collecting(strategy, "IC2612")
+        assert not any("收到新bar" in m for m in records)
+
+    def test_on_bar_exception_swallowed(self, strategy):
+        """on_bar处理异常被兜底记录，不向调用方传播"""
+        strategy.trading_day = datetime(2026, 12, 22)
+        strategy._resample_kline = MagicMock(side_effect=RuntimeError("重采样炸了"))
+        asyncio.run(strategy.on_bar(make_bar(datetime(2026, 12, 22, 9, 31))))  # 不应抛出

@@ -948,3 +948,45 @@ class TestSignalCacheRoundTrip:
 
         assert [s.model_dump() for s in strategy.signals] == [sig.model_dump()]
         assert strategy.get_position("IC2612").model_dump() == position
+
+
+@pytest.mark.unit
+class TestOnBarFilterAndGuard:
+    """on_bar合约/交易日过滤与异常兜底（收bar日志经super().on_bar(bar)复用基类实现）"""
+
+    @staticmethod
+    def _feed_collecting(strategy: AsymStrategy, dt: datetime, symbol: str) -> list[str]:
+        """喂一根bar并返回期间收集到的INFO日志"""
+        from loguru import logger
+
+        records: list[str] = []
+        sink_id = logger.add(lambda m: records.append(str(m)), level="INFO")
+        try:
+            feed(strategy, dt, 100.0, symbol=symbol)
+        finally:
+            logger.remove(sink_id)
+        return records
+
+    def test_accepted_bar_logged(self, strategy):
+        """本策略合约且当日的bar记录收bar日志"""
+        start_day(strategy, DAY1)
+        records = self._feed_collecting(strategy, DAY1.replace(hour=10, minute=0), "IC2612")
+        assert any("收到新bar" in m and "IC2612" in m for m in records)
+
+    def test_foreign_symbol_bar_not_logged(self, strategy):
+        """非本策略合约的bar被过滤：不记日志也不处理"""
+        start_day(strategy, DAY1)
+        records = self._feed_collecting(strategy, DAY1.replace(hour=10, minute=0), "IC2703")
+        assert not any("收到新bar" in m for m in records)
+
+    def test_other_day_bar_not_logged(self, strategy):
+        """非当前交易日的bar被过滤：不记日志也不处理"""
+        start_day(strategy, DAY1)
+        records = self._feed_collecting(strategy, DAY2.replace(hour=10, minute=0), "IC2612")
+        assert not any("收到新bar" in m for m in records)
+
+    def test_on_bar_exception_swallowed(self, strategy):
+        """on_bar处理异常被兜底记录，不向调用方传播"""
+        start_day(strategy, DAY1)
+        strategy.indicator_mgr.record_bar = MagicMock(side_effect=RuntimeError("指标采集炸了"))
+        feed(strategy, DAY1.replace(hour=10, minute=0), 100.0)  # 不应抛出
