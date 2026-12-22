@@ -207,14 +207,13 @@ class AsymStrategy(BaseStrategy):
             return
         await self.execute_signals()
 
-    async def on_bar(self, bar: BarData) -> None:
+    async def on_bar(self, bar: BarData) -> bool:
         """K线行情回调（仅接收当前主力合约bar）"""
         try:
-            if bar.symbol != self.symbol:
-                return
             if self.trading_day is None or bar.datetime.date() != self.trading_day.date():
-                return
-            await super().on_bar(bar)  # 记录收bar日志
+                return False
+            if not await super().on_bar(bar):  # 合约过滤+收bar日志（基类）
+                return False
             bar_time = bar.datetime.time()
 
             # 早盘窗口累积（09:30-11:29）
@@ -240,8 +239,10 @@ class AsymStrategy(BaseStrategy):
             # （回放中同样执行换仓推演以重建批次台账，报单在send_order_cmds层被抑制）
             if (self.enabled or self._replaying) and bar_time >= ROLL_BAR:
                 await self._ensure_roll(bar)
+            return True
         except Exception:
             logger.exception("策略 [{}] on_bar 异常", self.strategy_id)
+            return False
 
     def _current_asym(self) -> float | None:
         """当前ASYM值：判定后取定格值，早盘窗口内取截至当前的瞬时值"""

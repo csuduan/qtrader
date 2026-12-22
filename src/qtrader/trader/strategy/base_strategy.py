@@ -1131,12 +1131,21 @@ class BaseStrategy:
         """Tick行情回调（异步版本）"""
         pass
 
-    async def on_bar(self, bar: BarData) -> None:
-        """Bar行情回调：记录收bar日志（子类覆写时在合约过滤后调用await super().on_bar(bar)）"""
+    async def on_bar(self, bar: BarData) -> bool:
+        """Bar行情回调公共部分：过滤非本策略合约并记录收bar日志
+
+        子类覆写on_bar时以 `if not await super().on_bar(bar): return` 开头。
+
+        Returns:
+            bool: 是否为本策略合约的bar（False=已过滤，子类不应继续处理）
+        """
+        if bar.symbol != self.symbol:
+            return False
         logger.info(
             f"策略 [{self.strategy_id}] 收到新bar: {bar.symbol} {bar.interval} {bar.datetime} "
             f"open:{bar.open_price} close:{bar.close_price} update:{bar.update_time} type:{bar.type}"
         )
+        return True
 
     async def on_order(self, order: OrderData) -> None:
         """订单状态回调（异步版本）"""

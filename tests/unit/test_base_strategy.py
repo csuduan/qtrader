@@ -2054,28 +2054,46 @@ class TestStateRestore:
 
 @pytest.mark.unit
 class TestOnBarLog:
-    """on_bar收bar日志：基类实现，子类在合约过滤后经super().on_bar(bar)复用"""
+    """on_bar公共部分：基类过滤非本策略合约并记录收bar日志（bool返回值约定）"""
+
+    @staticmethod
+    def _bar(symbol: str = "SHFE.rb2505") -> BarData:
+        return BarData(
+            symbol=symbol,
+            interval="M1",
+            datetime=datetime(2026, 12, 22, 10, 0),
+            open_price=3500.0,
+            high_price=3510.0,
+            low_price=3490.0,
+            close_price=3505.0,
+        )
 
     @pytest.mark.asyncio
-    async def test_base_on_bar_logs_received_bar(self, strategy: BaseStrategy):
-        """基类on_bar记录收bar日志（合约、周期、收盘价）"""
+    async def test_base_on_bar_accepts_and_logs(self, strategy: BaseStrategy):
+        """本策略合约的bar：记录收bar日志并返回True"""
         from loguru import logger
 
         records: list[str] = []
         sink_id = logger.add(lambda m: records.append(str(m)), level="INFO")
         try:
-            await strategy.on_bar(
-                BarData(
-                    symbol="SHFE.rb2505",
-                    interval="M1",
-                    datetime=datetime(2026, 12, 22, 10, 0),
-                    open_price=3500.0,
-                    high_price=3510.0,
-                    low_price=3490.0,
-                    close_price=3505.0,
-                )
-            )
+            result = await strategy.on_bar(self._bar())
         finally:
             logger.remove(sink_id)
 
+        assert result is True
         assert any("收到新bar" in m and "SHFE.rb2505" in m and "3505.0" in m for m in records)
+
+    @pytest.mark.asyncio
+    async def test_base_on_bar_filters_foreign_symbol(self, strategy: BaseStrategy):
+        """非本策略合约的bar：不记日志并返回False"""
+        from loguru import logger
+
+        records: list[str] = []
+        sink_id = logger.add(lambda m: records.append(str(m)), level="INFO")
+        try:
+            result = await strategy.on_bar(self._bar(symbol="CFFEX.IC2703"))
+        finally:
+            logger.remove(sink_id)
+
+        assert result is False
+        assert not any("收到新bar" in m for m in records)

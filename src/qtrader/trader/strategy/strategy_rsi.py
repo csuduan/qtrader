@@ -220,13 +220,11 @@ class RsiStrategy(BaseStrategy):
             return
         await self.execute_signals()
 
-    async def on_bar(self, bar: BarData) -> None:
+    async def on_bar(self, bar: BarData) -> bool:
         """K线行情回调"""
         try:
-            # 只处理指定合约的K线
-            if bar.symbol != self.symbol:
-                return
-            await super().on_bar(bar)  # 记录收bar日志
+            if not await super().on_bar(bar):  # 合约过滤+收bar日志（基类）
+                return False
             # 重新生成K线
             short_bar, long_bar = self._resample_kline(bar)
             bar_time = bar.datetime.time()
@@ -237,8 +235,10 @@ class RsiStrategy(BaseStrategy):
                 await self._on_bar_high_vol(bar, bar_time, short_bar)
             else:
                 await self._on_bar_rsi(bar, bar_time, short_bar)
+            return True
         except Exception:
             logger.exception("策略 [{}] on_bar 异常", self.strategy_id)
+            return False
 
     def _apply_force_exit(self, bar_time: time, close_price: float) -> None:
         """强平检查：到达强平时间且信号未结束时强制结束信号"""
