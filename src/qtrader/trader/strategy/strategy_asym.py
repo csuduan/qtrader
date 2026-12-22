@@ -207,40 +207,35 @@ class AsymStrategy(BaseStrategy):
             return
         await self.execute_signals()
 
-    async def on_bar(self, bar: BarData) -> None:
-        """K线行情回调（仅接收当前主力合约bar）"""
-        try:
-            if bar.symbol != self.symbol:
-                return
-            if self.trading_day is None or bar.datetime.date() != self.trading_day.date():
-                return
-            bar_time = bar.datetime.time()
+    async def _on_bar(self, bar: BarData) -> None:
+        """K线处理（基类on_bar已过滤合约并记录收bar日志；仅接收当前交易日bar）"""
+        if self.trading_day is None or bar.datetime.date() != self.trading_day.date():
+            return
+        bar_time = bar.datetime.time()
 
-            # 早盘窗口累积（09:30-11:29）
-            if MORNING_START_BAR <= bar_time <= MORNING_END_BAR:
-                if bar_time == MORNING_START_BAR:
-                    self._m_open = bar.open_price
-                    self._m_high = bar.high_price
-                    self._m_low = bar.low_price
-                    self._m_count = 0
-                if self._m_open is not None:
-                    self._m_high = max(self._m_high, bar.high_price)
-                    self._m_low = min(self._m_low, bar.low_price)
-                    self._m_count += 1
+        # 早盘窗口累积（09:30-11:29）
+        if MORNING_START_BAR <= bar_time <= MORNING_END_BAR:
+            if bar_time == MORNING_START_BAR:
+                self._m_open = bar.open_price
+                self._m_high = bar.high_price
+                self._m_low = bar.low_price
+                self._m_count = 0
+            if self._m_open is not None:
+                self._m_high = max(self._m_high, bar.high_price)
+                self._m_low = min(self._m_low, bar.low_price)
+                self._m_count += 1
 
-            # 早盘窗口结束后计算ASYM信号（每交易日一次）
-            if not self._signal_decided and bar_time >= MORNING_END_BAR:
-                self._decide_signal()
+        # 早盘窗口结束后计算ASYM信号（每交易日一次）
+        if not self._signal_decided and bar_time >= MORNING_END_BAR:
+            self._decide_signal()
 
-            # 指标采集：当日bar及ASYM值（窗口内为瞬时值，判定后定格）
-            self.indicator_mgr.record_bar(bar, digits=6, asym=self._current_asym())
+        # 指标采集：当日bar及ASYM值（窗口内为瞬时值，判定后定格）
+        self.indicator_mgr.record_bar(bar, digits=6, asym=self._current_asym())
 
-            # 14:45换仓：同向纸面结转（零交易），反向/无信号退出结转批次并按需新建当日批次
-            # （回放中同样执行换仓推演以重建批次台账，报单在send_order_cmds层被抑制）
-            if (self.enabled or self._replaying) and bar_time >= ROLL_BAR:
-                await self._ensure_roll(bar)
-        except Exception:
-            logger.exception("策略 [{}] on_bar 异常", self.strategy_id)
+        # 14:45换仓：同向纸面结转（零交易），反向/无信号退出结转批次并按需新建当日批次
+        # （回放中同样执行换仓推演以重建批次台账，报单在send_order_cmds层被抑制）
+        if (self.enabled or self._replaying) and bar_time >= ROLL_BAR:
+            await self._ensure_roll(bar)
 
     def _current_asym(self) -> float | None:
         """当前ASYM值：判定后取定格值，早盘窗口内取截至当前的瞬时值"""

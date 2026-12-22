@@ -220,28 +220,18 @@ class RsiStrategy(BaseStrategy):
             return
         await self.execute_signals()
 
-    async def on_bar(self, bar: BarData) -> None:
-        """K线行情回调"""
-        try:
-            # 只处理指定合约的K线
-            if bar.symbol != self.symbol:
-                return
+    async def _on_bar(self, bar: BarData) -> None:
+        """K线处理（基类on_bar已过滤合约并记录收bar日志）"""
+        # 重新生成K线
+        short_bar, long_bar = self._resample_kline(bar)
+        bar_time = bar.datetime.time()
+        # 强制平仓检查（使用原始K线时间，两模式共用）
+        self._apply_force_exit(bar_time, bar.close_price)
 
-            logger.info(
-                f"策略 [{self.strategy_id}] 收到新bar: {bar.symbol} {bar.interval} {bar.datetime} open：{bar.open_price} close:{bar.close_price} update:{bar.update_time} type:{bar.type}"
-            )
-            # 重新生成K线
-            short_bar, long_bar = self._resample_kline(bar)
-            bar_time = bar.datetime.time()
-            # 强制平仓检查（使用原始K线时间，两模式共用）
-            self._apply_force_exit(bar_time, bar.close_price)
-
-            if self.param.mode == 1:
-                await self._on_bar_high_vol(bar, bar_time, short_bar)
-            else:
-                await self._on_bar_rsi(bar, bar_time, short_bar)
-        except Exception:
-            logger.exception("策略 [{}] on_bar 异常", self.strategy_id)
+        if self.param.mode == 1:
+            await self._on_bar_high_vol(bar, bar_time, short_bar)
+        else:
+            await self._on_bar_rsi(bar, bar_time, short_bar)
 
     def _apply_force_exit(self, bar_time: time, close_price: float) -> None:
         """强平检查：到达强平时间且信号未结束时强制结束信号"""
