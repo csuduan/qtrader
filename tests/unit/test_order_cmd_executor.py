@@ -2,7 +2,10 @@
 报单指令执行器测试
 """
 
+import asyncio
+from datetime import datetime
 from decimal import Decimal
+from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
@@ -12,9 +15,10 @@ from qtrader.models.object import (
     Offset,
     OrderData,
     OrderStatus,
+    OrderType,
     TradeData,
 )
-from qtrader.trader.order_cmd import OrderCmd, OrderCmdStatus, SplitStrategyType
+from qtrader.trader.order_cmd import OrderCmd, OrderCmdStatus
 from qtrader.trader.order_executor import OrderCmdExecutor
 from qtrader.utils.async_event_engine import AsyncEventEngine
 
@@ -44,7 +48,6 @@ def test_executor_initialization():
 @pytest.mark.asyncio
 async def test_executor_start_stop():
     """测试执行器启动和停止（异步任务模型）"""
-    import pytest
 
     executor, mock_event_engine, _ = make_executor()
 
@@ -441,3 +444,105 @@ if __name__ == "__main__":
     test_executor_process_cmd_trig_with_timeout_orders()
     test_executor_pass_position_to_cmd()
     print("\nAll executor tests passed!")
+
+
+# ==================== 指令落库 ====================
+
+
+def _make_filled_cmd() -> OrderCmd:
+    """构造已完成且有成交的指令"""
+    cmd = OrderCmd(
+        symbol="SHFE.rb2505",
+        direction=Direction.BUY,
+        offset=Offset.OPEN,
+        volume=2,
+        price=3500.0,
+        order_type=OrderType.MARKET,
+    )
+    cmd.status = OrderCmdStatus.FINISHED
+    cmd.filled_volume = 2
+    cmd.filled_price = 3501.5
+    cmd.finished_at = datetime.now()
+    return cmd
+
+
+@pytest.mark.asyncio
+async def test_persist_cmd_saves_filled_cmd(monkeypatch):
+    """有成交的指令落库：后台任务执行save并携带账户ID"""
+    saved: list[tuple[str, OrderCmd]] = []
+
+    async def fake_save(account_id: str, cmd: OrderCmd) -> None:
+        saved.append((account_id, cmd))
+
+    monkeypatch.setattr(
+        "qtrader.trader.order_executor.OrderCmdDao",
+        lambda: SimpleNamespace(save=fake_save),
+    )
+
+    executor, _, mock_engine = make_executor()
+    mock_engine.account_id = "TEST"
+
+    cmd = _make_filled_cmd()
+    executor._persist_cmd(cmd)
+    await asyncio.sleep(0.01)
+
+    assert saved == [("TEST", cmd)]
+
+
+@pytest.mark.asyncio
+async def test_persist_cmd_skips_without_account_id(monkeypatch):
+    """引擎无账户ID时不落库"""
+    called: list[OrderCmd] = []
+
+    async def fake_save(account_id: str, cmd: OrderCmd) -> None:
+        called.append(cmd)
+
+    monkeypatch.setattr(
+        "qtrader.trader.order_executor.OrderCmdDao",
+        lambda: SimpleNamespace(save=fake_save),
+    )
+
+    executor, _, mock_engine = make_executor()
+    mock_engine.account_id = None
+
+    executor._persist_cmd(_make_filled_cmd())
+    await asyncio.sleep(0.01)
+
+    assert called == []
+
+
+@pytest.mark.asyncio
+async def test_run_loop_persists_finished_filled_cmd(monkeypatch):
+    """主循环发现已完成且有成交的指令：落库并移出待处理队列"""
+    saved: list[OrderCmd] = []
+
+    async def fake_save(account_id: str, cmd: OrderCmd) -> None:
+        saved.append(cmd)
+
+    monkeypatch.setattr(
+        "qtrader.trader.order_executor.OrderCmdDao",
+        lambda: SimpleNamespace(save=fake_save),
+    )
+
+    executor, _, mock_engine = make_executor()
+    mock_engine.account_id = "TEST"
+
+    cmd = OrderCmd(
+        symbol="SHFE.rb2505",
+        direction=Direction.BUY,
+        offset=Offset.OPEN,
+        volume=1,
+    )
+    executor.register(cmd)
+    cmd.status = OrderCmdStatus.FINISHED
+    cmd.filled_volume = 1
+    cmd.filled_price = 3501.0
+
+    executor.start()
+    try:
+        await asyncio.sleep(0.3)
+    finally:
+        await executor.stop()
+
+    assert saved == [cmd]
+    assert cmd.cmd_id not in executor._pending_cmds

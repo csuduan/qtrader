@@ -26,6 +26,7 @@ from qtrader.models.object import (
     Exchange,
     Offset,
     OrderData,
+    OrderType,
     PositionData,
     TickData,
     TradeData,
@@ -2097,3 +2098,60 @@ class TestOnBarLog:
 
         assert result is False
         assert not any("收到新bar" in m for m in records)
+
+
+class TestCmdExpectedPrice:
+    """报单指令预期价格：入场/退场指令携带信号基准价，均为MARKET（对价成交）"""
+
+    @pytest.mark.asyncio
+    async def test_entry_cmd_carries_entry_price(self, strategy: BaseStrategy):
+        """建仓指令price=信号入场价且为MARKET"""
+        await strategy.init(datetime.now())
+        sig = Signal(signal_id="E", symbol="rb2505", entry_volume=-1, entry_price=6292.0)
+
+        cmds = strategy._build_entry_cmds(sig, 2)
+
+        assert len(cmds) == 1
+        assert cmds[0].offset == Offset.OPEN
+        assert cmds[0].price == 6292.0
+        assert cmds[0].order_type == OrderType.MARKET
+
+    @pytest.mark.asyncio
+    async def test_lock_activation_cmd_carries_entry_price(self, strategy: BaseStrategy):
+        """锁仓激活腿（平反向腿代替开仓）同样携带入场价且为MARKET"""
+        await strategy.init(datetime.now())
+        strategy.param.lock_position = True
+        strategy.trading_engine.get_contract.return_value = ContractData(
+            symbol="IM2612", exchange=Exchange.CFFEX, name="中证1000", multiple=200, pricetick=0.2
+        )
+        strategy.trading_engine.get_position.return_value = None
+        strategy._positions["IM2612"] = PositionData(
+            symbol="IM2612", exchange=Exchange.CFFEX, pos_short_yd=1
+        )
+        sig = Signal(signal_id="E", symbol="IM2612", entry_volume=1, entry_price=6292.0)
+
+        cmds = strategy._build_entry_cmds(sig, 1)
+
+        assert len(cmds) == 1
+        assert cmds[0].offset == Offset.CLOSE
+        assert cmds[0].price == 6292.0
+        assert cmds[0].order_type == OrderType.MARKET
+
+    @pytest.mark.asyncio
+    async def test_exit_cmd_carries_exit_price(self, strategy: BaseStrategy):
+        """退场指令price=信号退场价且为MARKET"""
+        await strategy.init(datetime.now())
+        sig = Signal(
+            signal_id="X",
+            symbol="rb2505",
+            entry_volume=1,
+            entry_filled_volume=1,
+            exit_date="2026-11-30",
+            exit_price=6301.5,
+        )
+
+        cmds = strategy._build_exit_cmds(sig, 1)
+
+        assert len(cmds) == 1
+        assert cmds[0].price == 6301.5
+        assert cmds[0].order_type == OrderType.MARKET

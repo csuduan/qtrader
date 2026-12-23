@@ -583,3 +583,40 @@ class BarTodayPo(Base):
             f"<BarTodayPo(symbol={self.symbol}, interval={self.interval}, "
             f"bar_time={self.bar_time}, account={self.account_id}, close={self.close_price})>"
         )
+
+
+class OrderCmdPo(Base):
+    """报单指令记录表（仅落库有成交的指令；price为预期价格，MARKET指令按对价成交）"""
+
+    __tablename__ = "order_cmds"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    cmd_id: Mapped[str] = mapped_column(String(64), nullable=False, unique=True, index=True)
+    account_id: Mapped[str] = mapped_column(
+        String(50), ForeignKey("accounts.account_id"), nullable=False
+    )
+    symbol: Mapped[str] = mapped_column(String(80), nullable=False, index=True)
+    direction: Mapped[str] = mapped_column(String(10), nullable=False)
+    offset: Mapped[str] = mapped_column(String(20), nullable=False)
+    volume: Mapped[int] = mapped_column(Integer, nullable=False)
+    order_type: Mapped[str] = mapped_column(String(10), nullable=False)
+    # 预期价格（LIMIT=报单价；MARKET=成交基准价，与filled_price计算滑点）
+    price: Mapped[Decimal | None] = mapped_column(Numeric(20, 4), nullable=True)
+    filled_volume: Mapped[int] = mapped_column(Integer, nullable=False)
+    filled_price: Mapped[Decimal | None] = mapped_column(Numeric(20, 4), nullable=True)
+    status: Mapped[str] = mapped_column(String(20), nullable=False)
+    finish_reason: Mapped[str | None] = mapped_column(String(100), nullable=True)
+    source: Mapped[str | None] = mapped_column(String(100), nullable=True)
+    remark: Mapped[str | None] = mapped_column(Text, nullable=True)
+    signal_id: Mapped[str | None] = mapped_column(String(100), nullable=True)
+    # 指令下发的全部订单ID（JSON数组，关联orders表实报对价）
+    order_ids: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
+    started_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+
+    def __repr__(self) -> str:
+        return (
+            f"<OrderCmdPo(cmd_id={self.cmd_id}, symbol={self.symbol}, "
+            f"volume={self.volume}, filled={self.filled_volume}@{self.filled_price})>"
+        )

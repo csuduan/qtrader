@@ -14,16 +14,15 @@ from qtrader.models.object import (
     OrderData,
     OrderRequest,
     OrderStatus,
+    OrderType,
     PositionData,
     TradeData,
 )
 from qtrader.trader.order_cmd import (
-    ActiveOrderInfo,
     OrderCmd,
     OrderCmdStatus,
     SimpleSplitStrategy,
     SplitOrder,
-    SplitStrategyType,
 )
 
 
@@ -541,9 +540,7 @@ def test_order_cmd_to_dict():
 
 def test_order_cmd_remark():
     """测试备注字段：默认为空，序列化透传"""
-    plain = OrderCmd(
-        symbol="SHFE.rb2505", direction=Direction.SELL, offset=Offset.OPEN, volume=1
-    )
+    plain = OrderCmd(symbol="SHFE.rb2505", direction=Direction.SELL, offset=Offset.OPEN, volume=1)
     assert plain.remark == ""
     assert plain.to_dict()["remark"] == ""
 
@@ -718,9 +715,9 @@ def test_order_cmd_left_retry_times_calculation():
     # 100手 / 10手每单 = 10单
     # _left_retry_times = 2 * 10 + 1 = 21
     expected_left_retry_times = 21
-    assert (
-        cmd._left_retry_times == expected_left_retry_times
-    ), f"Expected _left_retry_times={expected_left_retry_times}, got {cmd._left_retry_times}"
+    assert cmd._left_retry_times == expected_left_retry_times, (
+        f"Expected _left_retry_times={expected_left_retry_times}, got {cmd._left_retry_times}"
+    )
 
     print("test_order_cmd_left_retry_times_calculation passed")
 
@@ -941,3 +938,69 @@ if __name__ == "__main__":
     test_order_cmd_close_today_yesterday_split()
     test_order_cmd_open_position_no_position_needed()
     print("\nAll tests passed!")
+
+
+# ==================== order_type（预期价格语义） ====================
+
+
+def _make_running_cmd(**kwargs) -> OrderCmd:
+    """构造进入运行态并完成拆单的指令"""
+    cmd = OrderCmd(
+        symbol="SHFE.rb2505",
+        direction=Direction.BUY,
+        offset=Offset.OPEN,
+        volume=1,
+        **kwargs,
+    )
+    cmd.status = OrderCmdStatus.RUNNING
+    cmd.started_at = datetime.now()
+    cmd.split(None)
+    cmd._load_next_split_order()
+    return cmd
+
+
+def test_market_cmd_keeps_expected_price_for_slippage():
+    """MARKET指令：price为预期价格，报单请求不带价（由网关按对手价报单）"""
+    cmd = _make_running_cmd(price=3500.0, order_type=OrderType.MARKET)
+
+    assert cmd.order_type == OrderType.MARKET
+    assert cmd.price == 3500.0
+    req = cmd.trig()
+    assert isinstance(req, OrderRequest)
+    assert req.price is None
+
+
+def test_infer_limit_when_price_given():
+    """未指定order_type且price>0：推断为限价，报单按该价发出（手动限价单兼容）"""
+    cmd = _make_running_cmd(price=3500.0)
+
+    assert cmd.order_type == OrderType.LIMIT
+    req = cmd.trig()
+    assert isinstance(req, OrderRequest)
+    assert req.price == 3500.0
+
+
+def test_infer_market_when_zero_price():
+    """未指定order_type且price为0：市价，报单请求不带价"""
+    cmd = _make_running_cmd(price=0)
+
+    assert cmd.order_type == OrderType.MARKET
+    req = cmd.trig()
+    assert isinstance(req, OrderRequest)
+    assert req.price is None
+
+
+def test_to_dict_contains_order_type():
+    """to_dict包含order_type与预期价格"""
+    cmd = OrderCmd(
+        symbol="SHFE.rb2505",
+        direction=Direction.SELL,
+        offset=Offset.CLOSE,
+        volume=2,
+        price=3510.0,
+        order_type=OrderType.MARKET,
+    )
+
+    data = cmd.to_dict()
+    assert data["order_type"] == "MARKET"
+    assert data["price"] == 3510.0

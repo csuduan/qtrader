@@ -22,6 +22,7 @@ from qtrader.models.object import (
     OrderRequest,
     TradeData,
 )
+from qtrader.trader.dao.order_cmd_dao import OrderCmdDao
 from qtrader.trader.order_cmd import OrderCmd, OrderCmdStatus
 from qtrader.utils.async_event_engine import AsyncEventEngine, EventTypes
 from qtrader.utils.logger import get_logger
@@ -62,6 +63,9 @@ class OrderCmdExecutor:
         self._running = False
         self._task: asyncio.Task[None] | None = None
         self._loop: asyncio.AbstractEventLoop | None = None
+
+        # 指令落库后台任务（避免远程DB IO阻塞执行主循环）
+        self._persist_tasks: set[asyncio.Task[None]] = set()
 
         # 统计
         self._trig_count = 0
@@ -220,6 +224,8 @@ class OrderCmdExecutor:
                 for cmd_id, cmd in self._pending_cmds.items():
                     if cmd.is_finished:
                         self._emit_cmd_update(cmd)
+                        if cmd.filled_volume > 0:
+                            self._persist_cmd(cmd)
                         remove_list.append(cmd_id)
                     else:
                         try:
@@ -280,6 +286,15 @@ class OrderCmdExecutor:
                     self.logger.warning(f"撤单请求未受理: {req.order_id}")
             except Exception as e:
                 self.logger.error("撤单失败 {}: {!r}", req.order_id, e)
+
+    def _persist_cmd(self, cmd: OrderCmd) -> None:
+        """后台落库有成交的指令（失败仅记日志，不影响交易）"""
+        account_id = self._trading_engine.account_id
+        if not account_id:
+            return
+        task = asyncio.create_task(OrderCmdDao().save(account_id, cmd))
+        self._persist_tasks.add(task)
+        task.add_done_callback(self._persist_tasks.discard)
 
     def _trim_history(self) -> None:
         """裁剪历史指令到容量上限，优先淘汰已完成且最旧的，保留活跃指令"""

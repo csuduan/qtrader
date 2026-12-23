@@ -16,6 +16,7 @@ from qtrader.models.object import (
     Exchange,
     Offset,
     OrderData,
+    OrderType,
     PositionData,
     TickData,
     TradeData,
@@ -710,7 +711,8 @@ class BaseStrategy:
                     offset=Offset.CLOSE,
                     direction=direction,
                     volume=close_vol,
-                    price=0,
+                    price=sig.entry_price,
+                    order_type=OrderType.MARKET,
                     signal_id=sig.signal_id,
                     remark=f"信号：开{side_text}(锁仓)",
                 )
@@ -722,7 +724,8 @@ class BaseStrategy:
                     offset=Offset.OPEN,
                     direction=direction,
                     volume=remaining - close_vol,
-                    price=0,
+                    price=sig.entry_price,
+                    order_type=OrderType.MARKET,
                     signal_id=sig.signal_id,
                     remark=f"信号：开{side_text}",
                 )
@@ -756,7 +759,8 @@ class BaseStrategy:
                 offset=offset,
                 direction=direction,
                 volume=remaining,
-                price=0,
+                price=sig.exit_price,
+                order_type=OrderType.MARKET,
                 signal_id=sig.signal_id,
                 remark=remark,
             )

@@ -24,6 +24,7 @@ from qtrader.models.object import (
     OrderData,
     OrderRequest,
     OrderStatus,
+    OrderType,
     PositionData,
     TradeData,
 )
@@ -180,6 +181,8 @@ class OrderCmd:
         offset: Offset,
         volume: int,
         price: float | None = None,
+        # 订单类型：LIMIT时price即报单价；MARKET时price仅为预期价格（对价成交，用于计算滑点）
+        order_type: OrderType | None = None,
         # 拆单手数(默认5手)
         max_volume_per_order: int = 5,
         # 报单间隔(默认1秒)
@@ -202,7 +205,9 @@ class OrderCmd:
         self.symbol = symbol
         self.direction = direction
         self.offset = offset
-        self.price = price  # 报单价格，0或None表示市价
+        self.price = price  # 预期价格：LIMIT时即报单价，MARKET时仅作成交基准（计算滑点）
+        # 未指定时按price推断：有价即限价，无价即市价（兼容手动限价单）
+        self.order_type = order_type or (OrderType.LIMIT if price else OrderType.MARKET)
         self.volume_per_order = max_volume_per_order  # 最大单次手数
         self.order_interval = order_interval  # 报单间隔
         self.order_timeout = order_timeout  # 单次报单超时
@@ -425,7 +430,8 @@ class OrderCmd:
             direction=self.direction,
             offset=split_order.offset or self.offset,
             volume=volume,
-            price=self.price,
+            # 市价指令不带价，由网关按对手价报单
+            price=self.price if self.order_type == OrderType.LIMIT else None,
             slip=self.slip,
         )
         return req
@@ -561,6 +567,7 @@ class OrderCmd:
                 self.offset.value if isinstance(self.offset, (Direction, Offset)) else self.offset
             ),
             "volume": self.volume,
+            "order_type": self.order_type.value,
             "price": self.price,
             "filled_volume": self.filled_volume,
             "filled_price": round(self.filled_price, 2),
