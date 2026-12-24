@@ -21,22 +21,36 @@ def make_trader() -> MagicMock:
 
 
 def make_cmd_payload(cmd_id: str, started_at: str, status: str = "RUNNING") -> dict:
-    """Trader 进程返回的报单指令状态条目"""
+    """Trader 进程返回的报单指令状态条目（OrderCmd.to_dict 形状）"""
     return {
         "cmd_id": cmd_id,
         "status": status,
+        "finish_reason": "",
         "symbol": "SHFE.rb2505",
-        "filled_volume": 1,
-        "volume": 3,
         "direction": "BUY",
         "offset": "OPEN",
-        "limit_price": 3450.0,
+        "volume": 3,
+        "order_type": "MARKET",
+        "price": 3450.0,
+        "filled_volume": 1,
+        "filled_price": 3449.8,
+        "remaining_volume": 2,
+        "pending_volume": 1,
+        "is_active": True,
         "source": "手动报单",
         "remark": "信号：平多头(锁仓)",
+        "signal_id": "StrAsym-IC01.2026-12-23.1",
+        "created_at": started_at,
         "started_at": started_at,
         "finished_at": None,
         "total_orders": 2,
-        "finish_reason": "",
+        "order_ids": ["DQ.1", "DQ.2"],
+        "slippage": 0.2,
+        "max_volume_per_order": 5,
+        "order_interval": 1,
+        "order_timeout": 10,
+        "cmd_timeout": 120,
+        "slip": 0,
     }
 
 
@@ -83,15 +97,36 @@ class TestGetOrderCmdsStatus:
         assert first["symbol"] == "SHFE.rb2505"
         assert first["direction"] == "BUY"
         assert first["offset"] == "OPEN"
-        assert first["limit_price"] == 3450.0
+        assert first["order_type"] == "MARKET"
+        assert first["price"] == 3450.0
+        assert first["filled_price"] == 3449.8
+        assert first["slippage"] == 0.2
+        assert first["remaining_volume"] == 2
+        assert first["pending_volume"] == 1
         assert first["source"] == "手动报单"
         assert first["remark"] == "信号：平多头(锁仓)"
+        assert first["signal_id"] == "StrAsym-IC01.2026-12-23.1"
         assert first["volume"] == 3
         assert first["filled_volume"] == 1
         assert first["total_orders"] == 2
+        assert first["order_ids"] == ["DQ.1", "DQ.2"]
+        assert first["max_volume_per_order"] == 5
         assert first["started_at"] == "2026-09-01T11:00:00"
         assert first["finished_at"] is None
         mock_trading_manager.get_order_cmds_status.assert_awaited_once_with(ACCOUNT, "active")
+
+    def test_unexpected_fields_ignored(self, client, mock_trading_manager):
+        """Trader 侧多出的字段（如is_active）不进入响应契约"""
+        payload = make_cmd_payload("c_1", "2026-09-01T10:00:00")
+        payload["unknown_future_field"] = "x"
+
+        mock_trading_manager.get_order_cmds_status = AsyncMock(return_value=[payload])
+        resp = client.get(BASE, params={"account_id": ACCOUNT})
+
+        assert resp.status_code == 200
+        assert resp.json()["code"] == 0
+        assert "unknown_future_field" not in resp.json()["data"][0]
+        assert "is_active" not in resp.json()["data"][0]
 
     def test_backend_error(self, client, mock_trading_manager):
         mock_trading_manager.get_order_cmds_status = AsyncMock(side_effect=RuntimeError("boom"))

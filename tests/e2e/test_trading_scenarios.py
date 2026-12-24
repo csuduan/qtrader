@@ -109,6 +109,28 @@ class TestDirectOrder:
 class TestOrderCmd:
     """报单指令（账户页 → 报单指令页签）"""
 
+    @staticmethod
+    def _mock_account_page(page: Page, cmd: dict) -> None:
+        """mock 账户页后端：报单指令列表返回单条数据，其余接口兜底（列表接口回空列表，账户详情回空对象）"""
+        import json as _json
+
+        def handle(route, request):
+            path = re.sub(r"^\w+://[^/]+", "", request.url).split("?")[0]
+            data: object = []
+            if path == "/api/order-cmd" and request.method == "GET":
+                data = [cmd]
+            elif path == "/api/account/list" and request.method == "GET":
+                data = ["DQ"]
+            elif path == "/api/account" and request.method == "GET":
+                data = {}
+            return route.fulfill(
+                status=200,
+                content_type="application/json",
+                body=_json.dumps({"code": 0, "message": "ok", "data": data}),
+            )
+
+        page.route(API_PREFIX, handle)
+
     def test_order_cmd_empty_symbol_blocked(self, authed_page: Page):
         """无效单：指令弹窗不填合约代码 → 前端拦截提示"""
         page = authed_page
@@ -122,6 +144,73 @@ class TestOrderCmd:
         page.get_by_test_id("create-order-cmd-submit").click()
         expect(page.locator(".el-message--warning")).to_be_visible()
         expect(dialog).to_be_visible()
+
+    def test_detail_dialog_shows_full_cmd_info(self, page: Page):
+        """列表点详情 → 对话框展示指令完整信息（mock 列表数据，纯前端渲染）"""
+        cmd = {
+            "cmd_id": "e2e_cmd_1",
+            "status": "FINISHED",
+            "finish_reason": "ALL_COMPLETED",
+            "symbol": "SHFE.rb2505",
+            "direction": "SELL",
+            "offset": "CLOSE",
+            "volume": 3,
+            "order_type": "MARKET",
+            "price": 3450.0,
+            "filled_volume": 3,
+            "filled_price": 3449.8,
+            "remaining_volume": 0,
+            "pending_volume": 0,
+            "is_active": False,
+            "source": "策略-StrAsym-IC01",
+            "remark": "信号：平多头",
+            "signal_id": "StrAsym-IC01.2026-12-23.1",
+            "created_at": "2026-12-24T10:00:00",
+            "started_at": "2026-12-24T10:00:01",
+            "finished_at": "2026-12-24T10:00:05",
+            "total_orders": 2,
+            "order_ids": ["DQ.1", "DQ.2"],
+            "slippage": 0.2,
+            "max_volume_per_order": 5,
+            "order_interval": 1,
+            "order_timeout": 10,
+            "cmd_timeout": 120,
+            "slip": 0,
+        }
+        self._mock_account_page(page, cmd)
+
+        page.goto("/login")
+        page.evaluate("""() => {
+                localStorage.setItem('isLoggedIn', 'true');
+                localStorage.setItem('token', 'e2e-mock-token');
+                localStorage.setItem('userRole', 'admin');
+            }""")
+        page.goto("/account")
+        page.get_by_role("tab", name="报单指令").click()
+
+        row = page.locator("#pane-order-cmd tr:visible", has_text="SHFE.rb2505")
+        expect(row.first).to_be_visible()
+
+        page.get_by_test_id("order-cmd-detail-btn").click()
+        dialog = page.get_by_role("dialog").filter(has_text="报单指令详情")
+        expect(dialog).to_be_visible()
+
+        # 五个分组与关键字段可见
+        for text in [
+            "基本信息",
+            "成交与价格",
+            "执行参数",
+            "状态与时间",
+            "关联订单",
+            "市价（对手价追价）",
+            "3450.00",
+            "3449.80",
+            "+0.2",
+            "StrAsym-IC01.2026-12-23.1",
+            "DQ.1",
+            "ALL_COMPLETED",
+        ]:
+            expect(dialog.get_by_text(text).first).to_be_visible()
 
 
 # ==================== 导入换仓文件 ====================

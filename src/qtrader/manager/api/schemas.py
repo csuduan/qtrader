@@ -397,12 +397,26 @@ class OrderCmdRes(BaseModel):
     volume: int
     direction: str | None = None
     offset: str | None = None
-    limit_price: float | None = None
+    # 报单类型与预期价格：LIMIT时price即报单价，MARKET时price为成交基准（计算滑点）
+    order_type: str | None = None
+    price: float | None = None
+    filled_price: float = 0
+    slippage: float | None = None
+    remaining_volume: int = 0
+    pending_volume: int = 0
     source: str | None = None
     remark: str | None = None
+    signal_id: str | None = None
     started_at: datetime | None = None
     finished_at: datetime | None = None
     total_orders: int = 0
+    order_ids: list[str] = Field(default_factory=list)
     finish_reason: str | None = None
+    # 执行参数（与OrderCmd构造默认值一致）
+    max_volume_per_order: int = 5
+    order_interval: float = 1
+    order_timeout: int = 10
+    cmd_timeout: int = 60 * 2
+    slip: int = 0
     created_at: datetime = Field(default_factory=datetime.now)
     updated_at: datetime = Field(default_factory=datetime.now)

@@ -1004,3 +1004,85 @@ def test_to_dict_contains_order_type():
     data = cmd.to_dict()
     assert data["order_type"] == "MARKET"
     assert data["price"] == 3510.0
+
+
+def test_to_dict_contains_full_cmd_info():
+    """to_dict包含归属（signal_id/order_ids）与执行参数（详情页数据源）"""
+    cmd = OrderCmd(
+        symbol="SHFE.rb2505",
+        direction=Direction.BUY,
+        offset=Offset.OPEN,
+        volume=10,
+        price=3500.0,
+        order_type=OrderType.MARKET,
+        max_volume_per_order=3,
+        order_interval=2,
+        order_timeout=8,
+        total_timeout=300,
+        signal_id="StrAsym-IC01.2026-12-23.1",
+        slip=2,
+    )
+    cmd.all_order_ids.append("DQ.1")
+    cmd.all_order_ids.append("DQ.2")
+
+    data = cmd.to_dict()
+    assert data["signal_id"] == "StrAsym-IC01.2026-12-23.1"
+    assert data["order_ids"] == ["DQ.1", "DQ.2"]
+    assert data["total_orders"] == 2
+    assert data["max_volume_per_order"] == 3
+    assert data["order_interval"] == 2
+    assert data["order_timeout"] == 8
+    assert data["cmd_timeout"] == 300
+    assert data["slip"] == 2
+
+
+def test_slippage_signed_by_direction():
+    """滑点不利为正：买=成交均价-预期价，卖=预期价-成交均价"""
+    buy = OrderCmd(
+        symbol="SHFE.rb2505",
+        direction=Direction.BUY,
+        offset=Offset.OPEN,
+        volume=1,
+        price=3500.0,
+        order_type=OrderType.MARKET,
+    )
+    buy.filled_volume = 1
+    buy.filled_price = 3500.2
+    assert buy.to_dict()["slippage"] == 0.2
+
+    sell = OrderCmd(
+        symbol="SHFE.rb2505",
+        direction=Direction.SELL,
+        offset=Offset.CLOSE,
+        volume=1,
+        price=3500.0,
+        order_type=OrderType.MARKET,
+    )
+    sell.filled_volume = 1
+    sell.filled_price = 3499.8
+    assert sell.to_dict()["slippage"] == 0.2
+
+
+def test_slippage_none_without_fill_or_expected_price():
+    """无成交或无预期价时不出滑点"""
+    unfilled = OrderCmd(
+        symbol="SHFE.rb2505",
+        direction=Direction.BUY,
+        offset=Offset.OPEN,
+        volume=1,
+        price=3500.0,
+        order_type=OrderType.MARKET,
+    )
+    assert unfilled.to_dict()["slippage"] is None
+
+    no_expected = OrderCmd(
+        symbol="SHFE.rb2505",
+        direction=Direction.SELL,
+        offset=Offset.CLOSE,
+        volume=1,
+        price=0,
+        order_type=OrderType.MARKET,
+    )
+    no_expected.filled_volume = 1
+    no_expected.filled_price = 3500.0
+    assert no_expected.to_dict()["slippage"] is None

@@ -501,14 +501,35 @@ export interface OrderCmd {
   volume: number
   direction?: 'BUY' | 'SELL' | null
   offset?: 'OPEN' | 'CLOSE' | 'CLOSETODAY' | null
-  limit_price?: number | null
+  /** 预期价格：LIMIT时即报单价，MARKET时为成交基准（用于计算滑点） */
+  price?: number | null
+  /** 报单类型：LIMIT指定价 / MARKET市价 */
+  order_type?: string | null
+  /** 成交均价 */
+  filled_price?: number
+  /** 剩余手数（目标-已成交） */
+  remaining_volume?: number
+  /** 当前挂单中尚未成交的手数 */
+  pending_volume?: number
+  /** 滑点（价格单位，不利为正）；无成交或无预期价时为null */
+  slippage?: number | null
   source?: string | null
   /** 备注（报单意图，如"信号：平多头(锁仓)"：平多本意，锁仓下反向开空执行） */
   remark?: string | null
+  /** 关联信号ID（信号→指令一对多） */
+  signal_id?: string | null
   started_at?: string | null
   finished_at?: string | null
   total_orders?: number
+  /** 关联订单ID列表 */
+  order_ids?: string[]
   finish_reason?: string | null
+  /** 执行参数：单笔手数上限 / 报单间隔秒 / 单次报单超时秒 / 指令总超时秒 / 追价跳数 */
+  max_volume_per_order?: number
+  order_interval?: number
+  order_timeout?: number
+  cmd_timeout?: number
+  slip?: number
   created_at: string
   updated_at: string
 }

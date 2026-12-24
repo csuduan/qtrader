@@ -542,6 +542,14 @@ class OrderCmd:
         """是否完成(状态完成且没有挂单)"""
         return self.status == OrderCmdStatus.FINISHED
 
+    @property
+    def slippage(self) -> float | None:
+        """滑点（价格单位，不利为正）：买=成交均价-预期价，卖=预期价-成交均价；无成交或无预期价时为None"""
+        if self.filled_volume <= 0 or not self.price:
+            return None
+        diff = self.filled_price - self.price
+        return round(diff if self.direction == Direction.BUY else -diff, 4)
+
     def to_dict(self) -> dict[str, Any]:
         """转换为字典"""
         # 计算进行中手数（当前挂单中尚未成交的手数）
@@ -576,8 +584,16 @@ class OrderCmd:
             "is_active": self.is_active,
             "source": self.source,
             "remark": self.remark,
+            "signal_id": self.signal_id,
             "created_at": self.created_at.isoformat(),
             "started_at": self.started_at.isoformat() if self.started_at else None,
             "finished_at": self.finished_at.isoformat() if self.finished_at else None,
             "total_orders": len(self.all_order_ids),
+            "order_ids": list(self.all_order_ids),
+            "slippage": self.slippage,
+            "max_volume_per_order": self.volume_per_order,
+            "order_interval": self.order_interval,
+            "order_timeout": self.order_timeout,
+            "cmd_timeout": self.cmd_timeout,
+            "slip": self.slip,
         }

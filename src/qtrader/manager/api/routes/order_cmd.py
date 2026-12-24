@@ -41,25 +41,7 @@ async def get_order_cmds_status(
         result.sort(key=lambda x: x.get("started_at") or "", reverse=True)
 
         return success_response(
-            data=[
-                OrderCmdRes(
-                    cmd_id=cmd.get("cmd_id", ""),
-                    status=cmd.get("status", ""),
-                    symbol=cmd.get("symbol", ""),
-                    filled_volume=cmd.get("filled_volume", 0),
-                    volume=cmd.get("volume", 0),
-                    direction=cmd.get("direction"),
-                    offset=cmd.get("offset"),
-                    limit_price=cmd.get("limit_price"),
-                    source=cmd.get("source"),
-                    remark=cmd.get("remark"),
-                    started_at=cmd.get("started_at"),
-                    finished_at=cmd.get("finished_at"),
-                    total_orders=cmd.get("total_orders", 0),
-                    finish_reason=cmd.get("finish_reason", ""),
-                )
-                for cmd in result
-            ],
+            data=[OrderCmdRes(**cmd) for cmd in result],
             message="获取成功",
         )
     except Exception as e:
