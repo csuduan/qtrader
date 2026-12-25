@@ -47,7 +47,8 @@ async def get_contracts(
                 stmt = stmt.filter(ContractPo.product_type == product_type)
 
             if symbol_keyword:
-                stmt = stmt.filter(ContractPo.symbol.contains(symbol_keyword))
+                # 大小写不敏感：品种代码大小写因交易所而异（如INE.bc vs CZCE.AP）
+                stmt = stmt.filter(ContractPo.symbol.ilike(f"%{symbol_keyword}%"))
 
             if is_main is not None:
                 stmt = stmt.filter(ContractPo.is_main == is_main)

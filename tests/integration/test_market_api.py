@@ -409,6 +409,21 @@ class TestContractQueryAPI:
         assert rb["update_date"] == "2026-09-01"
         assert rb["updated_at"] == "2026-09-01T08:00:00"
 
+    def test_list_contracts_keyword_case_insensitive(self, client, tmp_path):
+        """合约代码搜索大小写不敏感：大写关键字可命中小写品种（如RB→rb2505）"""
+        db = make_contract_db(
+            tmp_path,
+            [make_contract("rb2505", "SHFE"), make_contract("IM2609", "CFFEX")],
+        )
+        with patch("qtrader.manager.api.routes.contract.get_async_database", return_value=db):
+            for keyword, expected in (("RB", ["rb2505"]), ("rb", ["rb2505"]), ("IM", ["IM2609"])):
+                resp = client.get("/api/contract/list", params={"symbol_keyword": keyword})
+
+                assert resp.status_code == 200
+                body = resp.json()
+                assert body["code"] == 0
+                assert [c["symbol"] for c in body["data"]] == expected, f"keyword={keyword}"
+
     def test_list_contracts_without_db(self, client):
         with patch("qtrader.manager.api.routes.contract.get_async_database", return_value=None):
             resp = client.get("/api/contract/list")
